@@ -11,8 +11,8 @@ const norm = (e: string): string => e.replace(/️/g, "");
 const ROUTING_SET = new Set<string>(ROUTING.map(norm));
 const label = (c: string | null): string => CATEGORY_LABELS.find((l) => categoryId(l) === categoryId(c ?? "")) ?? "";
 
-export const REPLY_WORKING = "Got it, filing…";
-export const REPLY_QUEUED = "Queued for the next planner run";
+/** The only sign on a post that the owner must act: the bot's ❓ reaction. Outcomes themselves go to the log. */
+export const FLAG = "❓";
 
 export interface PlannerDeps {
   store: Store; chat: Chat; api: Api; parser: Parser | null;
@@ -28,6 +28,7 @@ export class Planner {
   private d: PlannerDeps;
   private locks = new Map<string, Promise<unknown>>();
   private sweeping = false;
+  private ignoredLogged = new Set<string>();
   constructor(d: PlannerDeps) { this.d = d; }
 
   /** One message at a time per Discord message id; different messages run in parallel. */
@@ -46,12 +47,23 @@ export class Planner {
 
   async onMessage(m: IncomingMessage): Promise<void> {
     const d = this.d;
-    if (m.channelId !== d.channelId || m.authorBot || m.system) return;
-    if (d.ownerId && m.authorId !== d.ownerId) return;
+    if (m.channelId !== d.channelId) {
+      if (m.parentChannelId === d.channelId) d.log("ignored post inside a thread of the planner channel");
+      return;
+    }
+    if (m.authorBot || m.system) return;
+    if (d.ownerId && m.authorId !== d.ownerId) {
+      if (!this.ignoredLogged.has(m.id)) { // once per message: the gateway and the sweep can both see it
+        this.ignoredLogged.add(m.id);
+        if (this.ignoredLogged.size > 500) this.ignoredLogged.delete(this.ignoredLogged.values().next().value!);
+        d.log("ignored planner post from non-owner");
+      }
+      return;
+    }
     const fresh = d.store.insert({ id: m.id, channelId: m.channelId, createdMs: m.createdMs, content: JSON.stringify({ content: m.content, embeds: m.embeds, images: m.images }), status: "received" });
     if (!fresh) return; // already known: the sweep finishes anything half-done
     await this.lock(m.id, async () => {
-      await this.ensureAck(m.id, m.content);
+      await this.ensureAck(m.id);
       await this.process(m.id, m);
     });
   }
@@ -66,9 +78,9 @@ export class Planner {
     await this.lock(messageId, () => this.reconcile(messageId));
   }
 
-  // ---- acknowledgement: reactions and thread, each step recorded so a retry never repeats it ----
+  // ---- acknowledgement: reactions only, each one recorded so a retry never repeats it ----
 
-  private async ensureAck(id: string, text?: string): Promise<void> {
+  private async ensureAck(id: string): Promise<void> {
     const d = this.d;
     const row = d.store.get(id)!;
     const reacted = new Set<string>(JSON.parse(row.reacted) as string[]);
@@ -79,28 +91,33 @@ export class Planner {
       d.store.set(id, { reacted: JSON.stringify([...reacted]) });
     };
     await this.safe("react ✅", () => react(ACK)); // first, before anything slow
-    const thread = this.safe("thread", async () => {
-      const cur = d.store.get(id)!;
-      if (cur.reply_id) return;
-      let threadId = cur.thread_id;
-      if (!threadId) { threadId = await d.chat.startThread(row.channel_id, id, threadName(text ?? storedText(cur))); d.store.set(id, { thread_id: threadId }); }
-      const replyId = await d.chat.send(threadId, REPLY_WORKING);
-      d.store.set(id, { reply_id: replyId, reply_text: REPLY_WORKING });
-    });
-    const rest = (async () => { for (const e of ROUTING) await this.safe(`react ${e}`, () => react(e)); })();
-    await Promise.all([thread, rest]);
+    for (const e of ROUTING) await this.safe(`react ${e}`, () => react(e));
   }
 
-  private async say(id: string, text: string): Promise<void> {
+  private ackDone(row: Row): boolean {
+    const r = new Set<string>(JSON.parse(row.reacted) as string[]);
+    return [ACK, ...ROUTING].every((e) => r.has(norm(e)));
+  }
+
+  /** Adds or removes the ❓ reaction so it matches `on`. */
+  private async flag(id: string, on: boolean): Promise<void> {
     const d = this.d;
-    let row = d.store.get(id)!;
-    if (row.reply_text === text && row.reply_id) return;
-    await this.safe("reply", async () => {
-      if (!row.reply_id) { await this.ensureAck(id); row = d.store.get(id)!; }
-      if (!row.reply_id || !row.thread_id) return;
-      if (row.reply_text !== text) await d.chat.edit(row.thread_id, row.reply_id, text);
-      d.store.set(id, { reply_text: text });
+    const row = d.store.get(id);
+    if (!row) return;
+    if (new Set<string>(JSON.parse(row.reacted) as string[]).has(FLAG) === on) return;
+    await this.safe("flag ❓", async () => {
+      if (on) await d.chat.react(row.channel_id, id, FLAG);
+      else await d.chat.unreact(row.channel_id, id, FLAG);
+      const now = new Set<string>(JSON.parse(d.store.get(id)!.reacted) as string[]);
+      if (on) now.add(FLAG); else now.delete(FLAG);
+      d.store.set(id, { reacted: JSON.stringify([...now]) });
     });
+  }
+
+  /** An outcome is logged, never posted. Posts that need the owner also get ❓. */
+  private async report(id: string, text: string, needsInfo: boolean): Promise<void> {
+    this.d.log(`outcome: ${text.replace(/\n/g, " | ")}`);
+    await this.flag(id, needsInfo);
   }
 
   // ---- parsing ----
@@ -113,10 +130,10 @@ export class Planner {
     if (row.parsed) return this.reconcile(id);
     if (!d.parser) {
       d.store.set(id, { status: "queued" });
-      return this.say(id, REPLY_QUEUED);
+      return this.report(id, "queued for the next planner run (no AI key set)", true);
     }
     const msg = live ?? (await d.chat.fetchMessage(row.channel_id, id).catch(() => null)) ?? fromStored(row);
-    if (!msg) { d.store.set(id, { status: "manual" }); return this.say(id, "Could not read this post, left for the planner run"); }
+    if (!msg) { d.store.set(id, { status: "manual" }); return this.report(id, "Could not read this post, left for the planner run", true); }
     try {
       const raw = await d.parser.parse({ content: msg.content, embeds: msg.embeds, images: msg.images, nowIso: new Date(d.now()).toISOString() });
       const text = `${msg.content}\n${msg.embeds.map((e) => `${e.title ?? ""} ${e.description ?? ""}`).join("\n")}`;
@@ -130,10 +147,10 @@ export class Planner {
       d.log(`parse failed for ${id} (attempt ${attempts}): ${err.message}`);
       if (pe?.refusal || (pe && !pe.retryable) || attempts >= d.maxAttempts) {
         d.store.set(id, { status: "manual", attempts, last_error: err.message.slice(0, 300) });
-        await this.say(id, pe?.refusal ? "I could not read this one, left for the planner run" : "Could not parse this after several tries, left for the planner run");
+        await this.report(id, pe?.refusal ? "I could not read this one, left for the planner run" : "Could not parse this after several tries, left for the planner run", true);
       } else {
         d.store.set(id, { status: "failed", attempts, last_error: err.message.slice(0, 300), next_try_ms: d.now() + Math.min(60, 5 * 2 ** (attempts - 1)) * 60_000 });
-        await this.say(id, "Could not parse this yet, will retry");
+        await this.report(id, "Could not parse this yet, will retry", false);
       }
       return;
     }
@@ -165,7 +182,7 @@ export class Planner {
       }
       d.store.set(id, { status: "removed", removed_applied: 1 });
       if (!reacted.has(norm(TRASH))) { await this.safe("react 🗑️", async () => { await d.chat.react(row!.channel_id, id, TRASH); reacted.add(norm(TRASH)); setReacted(); }); }
-      return this.say(id, "Removed from the site. Take the ❌ off to bring it back.");
+      return this.report(id, "Removed from the site. Take the ❌ off to bring it back.", false);
     }
 
     if (row.removed_applied) { // undo
@@ -215,8 +232,10 @@ export class Planner {
       if (w.kind === "place" && !w.priv) estimate = true;
     }
     if (estimate) lines.push("Pins come from the AI and may be a bit off. Tap ❌ to remove.");
-    d.store.set(id, { status: want.length || notes.some((n) => n.startsWith("💭")) ? "filed" : "manual" });
-    await this.say(id, lines.join("\n") || "Nothing to file here, left for the planner run");
+    const filedAny = want.length > 0 || notes.some((n) => n.startsWith("💭"));
+    d.store.set(id, { status: filedAny ? "filed" : "manual" });
+    const needsInfo = !filedAny || notes.some((n) => n.includes("left for the planner run") || n.includes("not clearly an event"));
+    await this.report(id, lines.join("\n") || "Nothing to file here, left for the planner run", needsInfo);
   }
 
   // ---- the periodic pass: catches whatever the gateway missed, idempotently ----
@@ -254,15 +273,15 @@ export class Planner {
           await this.lock(row.id, () => this.reconcile(row.id));
         });
       }
-      // 2b. posts whose acknowledgement (reactions or thread reply) never finished
+      // 2b. posts whose reactions never finished, and queued posts that still need the ❓ flag (no AI key)
       for (const row of d.store.recent(d.now() - d.windowMs)) {
         if (row.status === "received" || row.status === "failed") continue; // step 3 handles these
-        const done = row.reply_id && (JSON.parse(row.reacted) as string[]).length >= ROUTING.length + 1;
-        if (done) continue;
+        const queuedNoKey = row.status === "queued" && !d.parser;
+        if (this.ackDone(row) && !queuedNoKey) continue;
         await this.safe(`ack ${row.id}`, () => this.lock(row.id, async () => {
           await this.ensureAck(row.id);
-          if (d.store.get(row.id)!.parsed) await this.reconcile(row.id);
-          else if (row.status === "queued" && !d.parser) await this.say(row.id, REPLY_QUEUED);
+          if (queuedNoKey) await this.flag(row.id, true);
+          else if (d.store.get(row.id)!.parsed) await this.reconcile(row.id);
         }));
       }
       // 3. the parse queue: stuck posts, retries that are due, and queued posts once a key exists
@@ -281,19 +300,12 @@ export class Planner {
   }
 }
 
-function storedText(row: Row): string { try { return (JSON.parse(row.content) as { content?: string }).content ?? ""; } catch { return ""; } }
 function fromStored(row: Row): IncomingMessage | null {
   try {
     const c = JSON.parse(row.content) as { content: string; embeds: IncomingMessage["embeds"]; images: string[] };
     return { id: row.id, channelId: row.channel_id, authorId: "", authorBot: false, system: false, content: c.content, embeds: c.embeds ?? [], images: c.images ?? [], createdMs: row.created_ms };
   } catch { return null; }
 }
-/** Thread names are plain text: no mentions, no links, short. */
-export function threadName(text: string): string {
-  const t = text.replace(/<[@#&!][^>]*>/g, "").replace(/https?:\/\/\S+/g, "").replace(/@/g, "").replace(/\s+/g, " ").trim().slice(0, 60);
-  return t || "Planner post";
-}
-
 export type Dest = "auto" | "cal" | "ev" | "evq" | "pl" | "idea";
 export interface Out { key: string; kind: "place" | "event"; item: ParsedItem; priv: boolean; dest: Dest }
 const DEST_ICON: Record<Dest, string> = { auto: "📌", cal: "📅", ev: "🎟️", evq: "❓", pl: "📍", idea: "💭" };

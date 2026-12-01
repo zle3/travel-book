@@ -5,7 +5,7 @@ import { Store } from "./store.ts";
 import { HttpApi } from "./apiClient.ts";
 import { ClaudeParser } from "./parser.ts";
 import { Planner } from "./planner.ts";
-import { DiscordChat, attachGateway } from "./discord.ts";
+import { DiscordChat, attachGateway, diagnosePlanner } from "./discord.ts";
 
 const cfg = loadConfig(process.env);
 const log = (m: string): void => console.log(`${new Date().toISOString()} ${m}`);
@@ -29,7 +29,10 @@ let ready = false;
 const beat = (): void => { if (ready) try { writeFileSync(cfg.heartbeatPath, String(Date.now())); } catch (e) { log(`heartbeat: ${(e as Error).message}`); } };
 const runSweep = (): void => { void planner.sweep().catch((e: Error) => log(`sweep: ${e.message}`)); };
 
-client.once("clientReady", () => { ready = true; log(`logged in as ${client.user?.tag}`); beat(); runSweep(); });
+client.once("clientReady", () => {
+  ready = true; log(`logged in as ${client.user?.tag}`); beat(); runSweep();
+  void diagnosePlanner(client, cfg.channelId, cfg.ownerId, log);
+});
 client.on("shardResume", () => runSweep()); // catch up right after a reconnect
 client.on("error", (e) => log(`client error: ${e.message}`));
 setInterval(beat, 30_000);

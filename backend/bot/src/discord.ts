@@ -1,12 +1,11 @@
 /**
- * discord.js adapter. Types only are imported from discord.js here so tests can drive it with a fake client.
- * Every message the bot sends carries allowedMentions {parse: [], repliedUser: false}: nothing it posts can ping anyone.
+ * discord.js adapter. The bot's only Discord output is reactions: it never starts threads, replies, sends or edits messages,
+ * so nothing it does can notify the owner. Types only are imported from discord.js for the adapter so tests can drive it with a fake client.
  */
-import type { Client, Message, TextBasedChannel, ThreadChannel } from "discord.js";
+import { ChannelType, PermissionFlagsBits, type Client, type Message, type TextBasedChannel } from "discord.js";
 import type { Chat, Embed, IncomingMessage } from "./types.ts";
 import type { Planner } from "./planner.ts";
 
-export const QUIET = { parse: [] as never[], repliedUser: false } as const;
 const cmp = (a: string, b: string): number => { const x = BigInt(a), y = BigInt(b); return x < y ? -1 : x > y ? 1 : 0; };
 
 export function toIncoming(m: Message): IncomingMessage {
@@ -15,7 +14,10 @@ export function toIncoming(m: Message): IncomingMessage {
     ...[...m.attachments.values()].filter((a) => (a.contentType ?? "").startsWith("image/")).map((a) => a.url),
     ...m.embeds.flatMap((e) => [e.image?.url, e.thumbnail?.url].filter((u): u is string => !!u)),
   ];
-  return { id: m.id, channelId: m.channelId, authorId: m.author.id, authorBot: !!m.author.bot, system: !!m.system, content: m.content ?? "", embeds, images: [...new Set(images)], createdMs: m.createdTimestamp };
+  // A message posted inside a thread arrives with the thread's id; its parent tells the planner where it came from.
+  const ch = m.channel as unknown as { isThread?: () => boolean; parentId?: string | null } | undefined;
+  const parentChannelId = ch?.isThread?.() ? ch.parentId ?? null : null;
+  return { id: m.id, channelId: m.channelId, authorId: m.author.id, authorBot: !!m.author.bot, system: !!m.system, content: m.content ?? "", embeds, images: [...new Set(images)], createdMs: m.createdTimestamp, parentChannelId };
 }
 
 export class DiscordChat implements Chat {
@@ -41,21 +43,6 @@ export class DiscordChat implements Chat {
     const m = await this.message(channelId, messageId);
     await m.reactions.resolve(emoji)?.users.remove(this.client.user!.id);
   }
-  async startThread(channelId: string, messageId: string, name: string): Promise<string> {
-    const m = await this.message(channelId, messageId);
-    if (m.thread) return m.thread.id;
-    return (await m.startThread({ name, autoArchiveDuration: 10080 })).id;
-  }
-  private async thread(id: string): Promise<ThreadChannel> {
-    const t = await this.client.channels.fetch(id);
-    if (!t || !t.isThread()) throw new Error(`thread ${id} not found`);
-    return t;
-  }
-  async send(threadId: string, text: string): Promise<string> { return (await (await this.thread(threadId)).send({ content: text, allowedMentions: QUIET })).id; }
-  async edit(threadId: string, messageId: string, text: string): Promise<void> {
-    const t = await this.thread(threadId);
-    await (await t.messages.fetch(messageId)).edit({ content: text, allowedMentions: QUIET });
-  }
   async fetchSince(channelId: string, afterId: string): Promise<IncomingMessage[]> {
     const batch = await (await this.channel(channelId)).messages.fetch({ after: afterId, limit: 100 });
     return [...batch.values()].sort((a, b) => cmp(a.id, b.id)).map(toIncoming);
@@ -76,6 +63,26 @@ export class DiscordChat implements Chat {
       if (users.some((u) => !u.bot && (!ownerId || u.id === ownerId)) && r.emoji.name) out.push(r.emoji.name);
     }
     return out;
+  }
+}
+
+/**
+ * Startup self-check, logged once on ready. Logs the channel's name and type and the permission names the bot has there,
+ * never ids or tokens. Never throws: a failure is itself the diagnostic.
+ */
+export async function diagnosePlanner(client: Client, channelId: string, ownerId: string, log: (m: string) => void): Promise<void> {
+  log(/^\d+$/.test(ownerId) ? `owner id set (${ownerId.length} digits)` : "owner id set but not all digits: check DISCORD_OWNER_ID");
+  try {
+    const channel = await client.channels.fetch(channelId);
+    if (!channel || !channel.isTextBased()) throw new Error("not a text channel");
+    const name = "name" in channel && channel.name ? channel.name : "(unnamed)";
+    log(`planner channel ok: #${name} (type ${ChannelType[channel.type] ?? channel.type})`);
+    const perms = "permissionsFor" in channel && client.user ? channel.permissionsFor(client.user) : null;
+    if (!perms) { log("planner channel permissions: unknown (the bot's member in this server is not cached)"); return; }
+    const yn = (flag: bigint): string => (perms.has(flag) ? "yes" : "no");
+    log(`planner channel permissions: ViewChannel ${yn(PermissionFlagsBits.ViewChannel)}, ReadMessageHistory ${yn(PermissionFlagsBits.ReadMessageHistory)}, AddReactions ${yn(PermissionFlagsBits.AddReactions)}`);
+  } catch (e) {
+    log(`planner channel NOT visible: ${(e as Error).message}`);
   }
 }
 

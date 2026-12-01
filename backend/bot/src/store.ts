@@ -2,6 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 
 export type Status = "received" | "queued" | "filed" | "manual" | "failed" | "removed";
 export interface FiledRef { key: string; kind: "place" | "event"; id: string; name: string; priv: boolean }
+/** thread_id, reply_id and reply_text are legacy columns: the bot no longer writes or reads them (no thread or reply path). */
 export interface Row {
   id: string; channel_id: string; created_ms: number; status: Status;
   thread_id: string | null; reply_id: string | null; reply_text: string;

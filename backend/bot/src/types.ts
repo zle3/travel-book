@@ -2,6 +2,8 @@ export interface Embed { title?: string; description?: string; url?: string; pro
 export interface IncomingMessage {
   id: string; channelId: string; authorId: string; authorBot: boolean; system: boolean;
   content: string; embeds: Embed[]; images: string[]; createdMs: number;
+  /** Set for messages inside a thread: the thread's parent channel id. */
+  parentChannelId?: string | null;
 }
 export interface ParsedItem {
   kind: "place" | "event" | "unclear";
@@ -13,10 +15,6 @@ export interface ParsedItem {
 export interface Chat {
   react(channelId: string, messageId: string, emoji: string): Promise<void>;
   unreact(channelId: string, messageId: string, emoji: string): Promise<void>;
-  /** Returns the thread id. Reuses the message's thread when it already has one. */
-  startThread(channelId: string, messageId: string, name: string): Promise<string>;
-  send(threadId: string, text: string): Promise<string>;
-  edit(threadId: string, messageId: string, text: string): Promise<void>;
   fetchSince(channelId: string, afterId: string): Promise<IncomingMessage[]>;
   fetchMessage(channelId: string, messageId: string): Promise<IncomingMessage | null>;
   latestId(channelId: string): Promise<string | null>;

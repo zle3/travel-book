@@ -9,23 +9,15 @@ export class FakeChat implements Chat {
   calls: string[] = [];
   messages: IncomingMessage[] = [];
   taps = new Map<string, string[]>();        // what Discord currently shows as tapped (non-bot)
-  edits = new Map<string, string>();          // reply message id -> latest text
-  sent: Array<{ threadId: string; text: string }> = [];
-  threads = new Map<string, string>();
   fail = new Set<string>();
-  private n = 1000;
   private rec(c: string): void { this.calls.push(c); if (this.fail.has(c)) throw new Error(`fake failure: ${c}`); }
   async react(_c: string, m: string, e: string): Promise<void> { this.rec(`react:${m}:${e}`); }
   async unreact(_c: string, m: string, e: string): Promise<void> { this.rec(`unreact:${m}:${e}`); }
-  async startThread(_c: string, m: string): Promise<string> { this.rec(`thread:${m}`); const id = this.threads.get(m) ?? `t${m}`; this.threads.set(m, id); return id; }
-  async send(t: string, text: string): Promise<string> { this.rec(`send:${t}`); const id = String(++this.n); this.sent.push({ threadId: t, text }); this.edits.set(id, text); return id; }
-  async edit(_t: string, id: string, text: string): Promise<void> { this.rec(`edit:${id}`); this.edits.set(id, text); }
   async fetchSince(_c: string, after: string): Promise<IncomingMessage[]> { return this.messages.filter((m) => BigInt(m.id) > BigInt(after)).slice(0, 100); }
   async fetchMessage(_c: string, id: string): Promise<IncomingMessage | null> { return this.messages.find((m) => m.id === id) ?? null; }
   async latestId(): Promise<string | null> { return this.messages.length ? this.messages[this.messages.length - 1]!.id : null; }
   async tappedEmojis(_c: string, id: string): Promise<string[] | null> { return this.taps.get(id) ?? []; }
   count(prefix: string): number { return this.calls.filter((c) => c.startsWith(prefix)).length; }
-  lastReply(): string { return [...this.edits.values()].pop() ?? ""; }
 }
 
 interface Stored extends ApiItemRef { fields: Record<string, unknown>; msg: string }
@@ -56,6 +48,9 @@ export class FakeParser implements Parser {
 
 export const msg = (id: string, content = "check out this cafe https://example.com", over: Partial<IncomingMessage> = {}): IncomingMessage =>
   ({ id, channelId: CH, authorId: OWNER, authorBot: false, system: false, content, embeds: [], images: [], createdMs: Date.now(), ...over });
+
+/** The bot's only output is its log: the outcome line of the latest action on a post. */
+export const lastOutcome = (logs: string[]): string => logs.filter((l) => l.startsWith("outcome: ")).pop() ?? "";
 
 export function setup(opts: { parser?: Parser | null; ownerId?: string | null; maxAttempts?: number; now?: () => number } = {}) {
   const store = new Store(":memory:"); const chat = new FakeChat(); const api = new FakeApi();
