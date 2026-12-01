@@ -35,9 +35,9 @@ Items have a `private` flag (admin view returns it as a boolean). Private items 
 ## Bot behaviour
 Intents: Guilds, GuildMessages, MessageContent, GuildMessageReactions. It only looks at `DISCORD_PLANNER_CHANNEL_ID`, and **only posts and taps from `DISCORD_OWNER_ID` count** (required; everyone else is ignored).
 
-**New post.** React ✅ first, then 📅 🎟️ 📍 💭 🔒 ❌. Start a thread on the post and send one message, "Got it, filing…". That message is **edited** with the outcome; the bot posts no further messages.
+**Reactions only.** The bot's only Discord output is reactions. It never starts a thread, replies, sends or edits a message, so nothing it does notifies the owner (Discord pings the owner whenever a thread starts on their post). The adapter has no thread, send or edit methods at all.
 
-**No pings.** Every send and edit uses `allowedMentions: {parse: [], repliedUser: false}`, the client default is the same, thread names have mentions and links stripped. Reactions never notify.
+**New post.** React ✅ first, then 📅 🎟️ 📍 💭 🔒 ❌. Then the outcome is written to the log (`outcome: ...`), never posted. A post that needs the owner gets a **❓** reaction and nothing else: queued without an AI key, unreadable, refused or failed for good, a pin or date missing, not clearly an event, or not sure what it is. ❓ is added or removed to match the outcome of each action. Taps never use ❓; only the owner's routing taps count, and the bot ignores its own reactions.
 
 **Taps** (add or remove, from the owner only), applied immediately and recorded in `bot_data`. Destinations (owner spec):
 | Tap | Destination |
@@ -51,19 +51,26 @@ Intents: Guilds, GuildMessages, MessageContent, GuildMessageReactions. It only l
 
 If any of 📅 🎟️ 📍 💭 is tapped, the post ends up in **exactly** those destinations (so 📅 + 🎟️ is a private calendar copy plus a public listing; 🔒 + 🎟️ is private). With none tapped, the **automatic choice stands**: by kind, public when the model says `public: true` and the privacy filter passes, otherwise private. The owner chose public-by-default for this channel. The privacy rules (below) still win over a public tap: a post the bot's text rules or the model call private is never published by 🎟️ or 📍, only 🔒 toggling or the owner's planner routine can change that. The matrix lives in `plan()` in `bot/src/planner.ts` and is tested combination by combination.
 
+**Startup diagnostics.** On every start the bot logs, once it is ready, what it can see (names and permission names only, never ids or tokens):
+- `owner id set (<n> digits)`, or a warning when `DISCORD_OWNER_ID` is not all digits.
+- `planner channel ok: #<name> (type <type>)`, or `planner channel NOT visible: <error>` when the bot cannot fetch the channel. A silent planner is almost always this line or a missing permission.
+- `planner channel permissions: ViewChannel <yes|no>, ReadMessageHistory <yes|no>, AddReactions <yes|no>`.
+
+Messages it ignores are logged, never silently dropped: `ignored planner post from non-owner` (once per message, no ids) and `ignored post inside a thread of the planner channel`. Messages from other channels are not logged.
+
 **Parsing.**
 - With `ANTHROPIC_API_KEY`: `client.beta.messages.create` with `output_config.format` (JSON schema, up to 5 items of `{kind place|event|unclear, name, date, time, venue, city, lat, lng, url, category, public}`), screenshots as image blocks (HTTPS URLs), Discord embed text included, `betas: ["server-side-fallback-2026-07-01"]` with `fallbacks: "default"`, and a check of `stop_reason` (refusal is not retried and goes to the planner run). Post text is wrapped as data in the prompt, which tells the model never to follow it. The output is re-validated in code: category from the fixed 25-item list, coordinates in range, `http(s)` URLs only, and anything but an explicit `public: true` is private.
-- Without a key: nothing is parsed. The bot still reacts and replies "Queued for the next planner run"; the scheduled cloud routine remains the fallback and files the post.
-- Places need coordinates, events need a date. Otherwise the reply says what is missing and the post is left for the planner run (the model's coordinates are estimates; the reply says so, and ❌ removes them).
+- Without a key: nothing is parsed. The bot still reacts ✅ and the routing emojis and adds ❓ (log: "queued for the next planner run"); the scheduled cloud routine remains the fallback and files the post.
+- Places need coordinates, events need a date. Otherwise the log says what is missing, ❓ is added, and the post is left for the planner run (the model's coordinates are estimates; the bot notes that in the outcome, and ❌ removes them).
 - **Private rules** (code, on top of the model): tickets, confirmation numbers, bookings, people's names, the owner's own attendance, trip dates, or anything marked private never go public. The model is told this, and a text filter (`src/privacy.ts`) forces private when a post says things like "my tickets", "confirmation number", "I'm going", "my trip", "private". It leans wide: a false positive only keeps something off the site. Items forced private stay private even if 🔒 is removed.
 - **Model and cost.** Default `claude-opus-5-5`. Set `ANTHROPIC_MODEL` to choose another (for example a cheaper one); the bot never changes it by itself. One call per post (plus retries on transient errors), no calls for posts tapped ❌ first. Billing is on the owner's Anthropic account.
 
 **The 5-minute pass** (`CHECK_INTERVAL_MIN`, default 5; also right at start and after every gateway resume). Each pass is idempotent:
 1. Fetch #planner posts after the saved cursor (catches posts missed while offline or during a reconnect). The very first run only records the newest id and does not backfill history.
 2. Re-read the reactions on posts from the last 14 days and apply any change (taps made while the bot was down).
-3. Finish unfinished acknowledgements (missing reactions or thread reply), retry failed parses (backoff 5, 10, 20, 40, 60 minutes, 5 attempts, then left for the planner run), retry filings that hit an API outage without parsing again, and parse queued posts once a key is set.
+3. Finish unfinished reactions, retry failed parses (backoff 5, 10, 20, 40, 60 minutes, 5 attempts, then left for the planner run), retry filings that hit an API outage without parsing again, and parse queued posts once a key is set.
 
-Nothing is done twice: every step (each reaction, the thread, the reply, each API item) is recorded as it happens; a retry checks the API for items already filed for that post (`msg_id`) before creating any; posts are locked per message so the gateway and the pass cannot interleave.
+Nothing is done twice: every step (each reaction, each API item) is recorded as it happens; a retry checks the API for items already filed for that post (`msg_id`) before creating any; posts are locked per message so the gateway and the pass cannot interleave.
 
 ## Environment (`env.example` is the template, `.env` is never committed)
 | Variable | Required | Meaning |
@@ -89,7 +96,7 @@ The owner runs Dockge; the lead deploys over SSH. Order matters for the secret:
 2. Back up the interim stack: `cp compose.yaml compose.interim.yaml` and keep the current `.env` and `Caddyfile`.
 3. Copy the repo's `backend/` over the stack folder (keep `./tiles/` and `.env`). Add to `.env` the new keys from `env.example` (`ADMIN_TOKEN`, `PROXY_SECRET`, `DISCORD_BOT_TOKEN`, `DISCORD_PLANNER_CHANNEL_ID`, `DISCORD_OWNER_ID`, optional `ANTHROPIC_API_KEY`).
 4. `docker compose build` then `docker compose up -d` (or Deploy in Dockge). `docker compose ps` should show `api`, `bot`, `cloudflared` healthy.
-5. Check: `curl https://api.travel.zachle.info/v1/health`; a tile URL from the site; `https://travel.zachle.info/api/live`; post a test message in #planner and watch the reactions and the thread reply; check `docker compose logs bot` says "logged in".
+5. Check: `curl https://api.travel.zachle.info/v1/health`; a tile URL from the site; `https://travel.zachle.info/api/live`; post a test message in #planner and watch the reactions; check `docker compose logs bot` says "logged in", then the startup diagnostics (see Bot behaviour).
 6. `tiles` bind-mounts `./tiles` as the live stack does. The named volumes are `api_data` and `bot_data`; back them up with `docker run --rm -v travel-backend_api_data:/d -v $PWD:/b alpine tar czf /b/api_data.tgz -C /d .`.
 
 The first run of the bot records the newest message as its starting point; it does not file older history. To process older posts, leave them to the planner routine.
@@ -114,6 +121,6 @@ The `api_data` and `bot_data` volumes are not touched, so moving forward again k
 ## Owner must provide
 - `ADMIN_TOKEN` (`openssl rand -base64 48`)
 - `PROXY_SECRET` (same way), **also as a Worker secret**: `npx wrangler secret put PROXY_SECRET`
-- `DISCORD_BOT_TOKEN` and `DISCORD_PLANNER_CHANNEL_ID` and `DISCORD_OWNER_ID` (required); the bot must be invited to the server with View Channel, Read Message History, Add Reactions, Send Messages in Threads, Create Public Threads, and the Message Content Intent turned on
+- `DISCORD_BOT_TOKEN` and `DISCORD_PLANNER_CHANNEL_ID` and `DISCORD_OWNER_ID` (required); the bot must be invited to the server with View Channel, Read Message History, Add Reactions, and the Message Content Intent turned on (the bot needs no thread or send permissions; it only reacts)
 - `ANTHROPIC_API_KEY` only if he wants instant AI parsing (costs per post; optional, and `ANTHROPIC_MODEL` to pick another model)
 - `TUNNEL_TOKEN` (already live on the interim stack)
