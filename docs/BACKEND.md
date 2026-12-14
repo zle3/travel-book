@@ -14,8 +14,8 @@ One Dockge stack at `backend/` (`compose.yaml`, `env.example`). Contract the sit
 ## Services
 | Service | What | Image |
 |---|---|---|
-| `api` | `backend/api`: Node 22, TypeScript run directly (no build step), **no runtime dependencies** (`node:http`, `node:sqlite`). Live data, admin CRUD, tiles proxy. | built from `./api`, base image pinned by digest |
-| `bot` | `backend/bot`: discord.js gateway bot, `@anthropic-ai/sdk` for optional AI parsing. | built from `./bot`, base image pinned by digest, deps pinned in `package-lock.json` |
+| `api` | `backend/api`: Node 22, TypeScript run directly (no build step), **no runtime dependencies** (`node:http`, `node:sqlite`). Live data, admin CRUD, tiles proxy. | built from `./api`, base image pinned by digest (`node:22.24.0-alpine3.25`), npm/npx/corepack/yarn removed from the image |
+| `bot` | `backend/bot`: discord.js gateway bot, `@anthropic-ai/sdk` for optional AI parsing. | built from `./bot`, base image pinned by digest (same as `api`), deps pinned in `package-lock.json`, npm/npx/corepack/yarn removed after `npm ci` |
 | `tiles` | go-pmtiles serving `./tiles/*.pmtiles`. Internal only. | `protomaps/go-pmtiles:v1.31.2` |
 | `cloudflared` | Tunnel to `http://api:8787`. | `cloudflare/cloudflared:2026.11.2` |
 
