@@ -20,15 +20,13 @@ How work moves from request to production without duplicated effort or conflicts
 - Fill in: gate policy, indexing policy, what the owner has approved to launch, any placeholder-deploy approvals.
 
 ## Team
-| Area | First tier (Haiku) | Escalation (Sonnet) | Top (Opus) |
-|---|---|---|---|
-| Web: copy, pages, data | `kotone-content` | `kotone-senior-web` | `kotone-architect` |
-| Web: design system, components, layout | `kotone-ui` | `kotone-senior-web` | `kotone-architect` |
-| Web: interactive features | `kotone-feature` | `kotone-senior-web` | `kotone-architect` |
-| DevOps: tests, hooks, build, deploy config | `kotone-devops` | `kotone-senior-ops` | `kotone-architect` |
-| SysAdmin: GitHub, Cloudflare, deps, secrets | `kotone-sysadmin` | `kotone-senior-ops` | `kotone-architect` |
-| Merging + production deploys | — | `kotone-merge-queue` (only merger) | — |
-| Review and audit (read-only, never edits or merges) | `kotone-reviewer` | — | — |
+| Area | Agent (Haiku first pass; Sonnet medium on `ESCALATE: sonnet`) | Top (Opus) |
+|---|---|---|
+| Web: copy, pages, data, design system, components, layout, interactive features | `kotone-web` | `kotone-architect` |
+| Ops: tests, hooks, build, deploy config, GitHub, Cloudflare, deps, secrets | `kotone-ops` | `kotone-architect` |
+| Code outside the site (any language) | `kotone-dev` | `kotone-architect` |
+| Merging + production deploys | `kotone-merge-queue` (only merger) | — |
+| Review and audit (read-only, never edits or merges) | `kotone-reviewer` | — |
 
 The `kotone-*` agents are **global and project-neutral** (installed in `~/.claude/agents/` by the framework's `kotone-install`). They carry no project knowledge of their own. For everything project-specific they read this file, `DESIGN.md` and `PRODUCT.md`, plus the task's claim and worktree.
 
