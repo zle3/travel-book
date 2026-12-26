@@ -17,7 +17,15 @@ const gestureFor = (p, cdp) => async (x, y, dy, steps = 8) => {
   await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
   await p.waitForTimeout(600);
 };
-const centerOf = async (p, sel) => { const b = await p.locator(sel).first().boundingBox(); return { x: b.x + b.width / 2, y: b.y + b.height / 2 }; };
+// The list is drawn again when the map moves, so a row can vanish between finding and measuring it: measure again until there is a position.
+const centerOf = async (p, sel) => {
+  for (let i = 0; i < 40; i++) {
+    const b = await p.locator(sel).first().boundingBox({ timeout: 1000 }).catch(() => null);
+    if (b) return { x: b.x + b.width / 2, y: b.y + b.height / 2 };
+    await p.waitForTimeout(50);
+  }
+  throw new Error(`${sel} had no position on the page in 40 tries`);
+};
 
 export default async function (page, base) {
   const ctx = await newPhone(page.context().browser());

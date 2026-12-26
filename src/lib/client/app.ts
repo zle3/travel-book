@@ -464,14 +464,17 @@ ${cfg.manifest.hasBeen ? `<label class="sw"><span class="nm">Hide places I have 
   }
 
   // ---------- tabs
-  let tab: "places" | "shows" | "picks" = "places";
+  let tab: "places" | "shows" | "picks" = "places", showsOpener: HTMLElement | null = null;
   app.showTab = (t) => {
     if (t === "picks") { app.openSheet("picksSheet"); return; }
     tab = t;
-    const shows = $("#shows");
+    const shows = $("#shows"), opening = t === "shows" && !shows.classList.contains("on"), leaving = t !== "shows" && shows.contains(document.activeElement);
+    if (opening) showsOpener = document.activeElement as HTMLElement | null;
     shows.classList.toggle("on", t === "shows"); shows.setAttribute("aria-hidden", String(t !== "shows"));
     $$("#bar [data-tab]").forEach((b) => b.setAttribute("aria-current", String(b.dataset.tab === t)));
     if (t === "shows") window.dispatchEvent(new CustomEvent("tb:shows"));
+    if (opening) ($("[data-tab=places]", shows) ?? shows).focus({ preventScroll: true });   // still empty right after the page load: the first draw moves it on
+    else if (leaving) showsOpener?.focus({ preventScroll: true });   // the page is hidden now, with whatever had the focus
   };
   app.addLive = (list) => {
     for (const p of list) { if (app.byId.has(p.id)) continue; app.places.push(p); app.byId.set(p.id, p); }
@@ -522,14 +525,19 @@ ${cfg.manifest.hasBeen ? `<label class="sw"><span class="nm">Hide places I have 
       case "peekPrev": case "peekNext": { if (selected?.kind !== "place") break; const i = nearby.findIndex((q) => q.id === (selected as { id: string }).id) + (act === "peekNext" ? 1 : -1); const p = nearby[i]; if (p) { selected = { kind: "place", id: p.id }; showPeek(); app.ctl?.flyTo(p.x, p.y, Math.max(app.view.zoom, 15), sheetPad()); } break; }
       case "seg": sheetCtl?.snap(t.dataset.seg === "list" ? "full" : "half"); break;
       case "sort": { const m = $("#sortmenu"); const on = !m.classList.contains("on"); m.classList.toggle("on", on); t.setAttribute("aria-expanded", String(on)); if (on) m.innerHTML = ([["near", "Nearest"], ["mix", "Mix of my lists and others"], ["az", "A to Z"]] as [Sort, string][]).map(([k, l]) => `<button role="menuitemradio" aria-checked="${sort === k}" data-act="sortSet" data-sort-key="${k}" type="button">${l}${icon("u-check")}</button>`).join(""); break; }
-      case "sortSet": sort = t.dataset.sortKey as Sort; saveSort(sort); closeSort(); recompute(); renderFeed(); break;
+      case "sortSet": sort = t.dataset.sortKey as Sort; saveSort(sort); closeSort(true); recompute(); renderFeed(); break;
       case "sharePicks": { const url = link(); const text = "My picks from Little Travel Book"; if (navigator.share) navigator.share({ title: text, text, url }).catch(() => {}); else navigator.clipboard?.writeText(url).then(() => toast("Link copied. Send it along."), () => toast("Could not copy the link")); break; }
       case "copyPicks": navigator.clipboard?.writeText(picksText(picksRows(), link())).then(() => toast("Copied as text"), () => toast("Could not copy")); break;
       case "saveShared": app.picks = cleanIds([...app.picks, ...app.shared]); app.shared = []; savePicks(app.picks); pills(); app.ctl?.setPlaces(filtered(), hearted()); rerenderOpen(); toast("Saved to your picks"); break;
       case "xq": { const q = $<HTMLInputElement>("#q"); q.value = ""; q.dispatchEvent(new Event("input")); q.focus(); break; }
     }
   });
-  function closeSort(): void { $("#sortmenu").classList.remove("on"); $("[data-act=sort]").setAttribute("aria-expanded", "false"); }
+  /** `back`: return focus to the button; the menu that had it is hidden now. Not after a tap elsewhere. */
+  function closeSort(back = false): void {
+    const button = $<HTMLElement>("[data-act=sort]");
+    $("#sortmenu").classList.remove("on"); button.setAttribute("aria-expanded", "false");
+    if (back) button.focus({ preventScroll: true });
+  }
   document.addEventListener("change", (e) => {
     const t = e.target as HTMLInputElement; const act = t.dataset?.act;
     if (act === "list") { app.filters.offLists = t.checked ? app.filters.offLists.filter((x) => x !== t.dataset.list) : [...app.filters.offLists, t.dataset.list!]; app.refresh(); }
@@ -541,7 +549,7 @@ ${cfg.manifest.hasBeen ? `<label class="sw"><span class="nm">Hide places I have 
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
       if (openId) { closeSheetNow(); return; }
-      if ($("#sortmenu").classList.contains("on")) { closeSort(); return; }
+      if ($("#sortmenu").classList.contains("on")) { closeSort(true); return; }
       if ($("#shows").classList.contains("on")) { app.showTab("places"); return; }
       if (selected) closePeek();
     }
