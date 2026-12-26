@@ -5,7 +5,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync, spawn } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, cpSync, chmodSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, cpSync, chmodSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -57,6 +57,7 @@ if [[ "$1 $2" == "pr view" ]]; then
   if [[ -n "$br" ]]; then printf '%s\\tMERGEABLE\\tCLEAN\\n' "$(git rev-parse "origin/$br")"; exit 0; fi
   printf '%s\\tMERGEABLE\\tCLEAN\\n' "$(git rev-parse HEAD)"; exit 0
 fi
+[[ "$1 $2" == "pr comment" ]] && { echo "STUB comment $*" >> "\${KOTONE_FAKE_LOG:-/dev/null}"; exit 0; }
 [[ "$1 $2" == "pr close" ]] && { echo "STUB closed $*" >> "\${KOTONE_FAKE_LOG:-/dev/null}"; exit 0; }
 if [[ "$1 $2" == "pr merge" ]]; then
   if [[ -n "\${KOTONE_FAKE_MERGE_FAIL:-}" ]]; then
@@ -789,6 +790,32 @@ test('K6 review at run (single): the reviewed head merges, and transient retries
   const r2 = c.go(1, env); assert.equal(r2.status, 0, r2.stdout + r2.stderr); assert.match(r2.stdout, /PR 312: merged/);
   assert.equal(c.merges().length, 1);
 });
+// GitHub still answers with `sha`, while the fetched branch may already be further: gh gets a fixed head instead of KOTONE_FAKE_HEADS
+const githubSays = (id, sha) => ({ ...GATE_ON, KOTONE_FAKE_HEADS: '', KOTONE_FAKE_HEAD: `task/${id}`, KOTONE_FAKE_OID: sha });
+test('review at run (single): a push just before the run is refused although GitHub still reports the reviewed head', () => {
+  const c = real(setup()); c.ready('p1'); const sha = addReviewed(c, 'p1', 317); pushMore(c, 'p1'); const pushed = originHead(c, 'p1');
+  const r = c.go(1, githubSays('p1', sha));
+  assert.deepEqual(c.events(), [], 'refused before the check'); assert.equal(c.merges().length, 0);
+  assert.match(r.stdout, new RegExp(`REFUSED: PR 317 head is ${pushed} but the reviewed commit is ${sha}: new commits`));
+  assert.equal(c.state('p1'), 'failed'); assert.equal(originHead(c, 'p1'), pushed, 'the branch is left alone');
+});
+test('review at run (single): the runner\'s own pushed head is accepted while GitHub still reports the reviewed one', () => {
+  const c = real(setup()); c.ready('p2'); const sha = addReviewed(c, 'p2', 318); c.heads = '318=task/p2';
+  const wt = join(c.env.KOTONE_WORKTREES, `${SLUG}-other`); git(c.repo, 'worktree', 'add', '-q', '--detach', wt, 'origin/main');
+  writeFileSync(join(wt, 'other.txt'), 'x'); git(wt, 'add', '.'); git(wt, 'commit', '-qm', 'other'); git(wt, 'push', '-q', 'origin', 'HEAD:main');  // so the pushed head is a new merge commit
+  const r1 = c.go(1, { ...GATE_ON, KOTONE_FAKE_MERGE_FAIL: '3' }); assert.match(r1.stdout, /merge not accepted yet \(transient\)/, r1.stdout); assert.notEqual(originHead(c, 'p2'), sha);
+  const r2 = c.go(1, githubSays('p2', sha)); assert.deepEqual(c.events(), ['check', 'check'], r2.stdout);
+});
+test('review at run (single): main moving restarts a reviewed entry, and the head the runner pushed before is accepted', () => {
+  const c = real(setup()); c.ready('p4'); addReviewed(c, 'p4', 320); c.heads = '320=task/p4';
+  const r = c.go(1, { ...GATE_ON, KOTONE_FAKE_ON_WAIT: movesMain(c) });
+  assert.match(r.stdout, /PR 320: merged/, r.stdout + r.stderr); assert.deepEqual(c.events(), ['check', 'check']);
+});
+test('review at run (single): a permitted fix-up pushed just before the run keeps the review', () => {
+  const c = real(setup()); const fx = { KOTONE_MQ_FIXUP_TEST_GLOBS: 'p3.txt' }; c.ready('p3'); const sha = addReviewed(c, 'p3', 319);
+  const wt = join(c.env.KOTONE_WORKTREES, `${SLUG}-p3`); writeFileSync(join(wt, 'p3.txt'), 'fixed'); git(wt, 'commit', '-qam', 'fix-up'); git(wt, 'push', '-q', 'origin', 'task/p3');
+  const r = c.go(1, { ...githubSays('p3', sha), ...fx }); assert.deepEqual(c.events(), ['check'], r.stdout);
+});
 test('K6 review at run (single): an entry queued while the gate was off is refused once the gate is on', () => {
   const c = real(setup()); c.queue([['v3', 313]]);  // added with KOTONE_MQ_REQUIRE_REVIEW=0
   const r = c.go(1, GATE_ON); assert.match(r.stdout, /REFUSED: PR 313 was queued while the review gate was off/);
@@ -846,6 +873,64 @@ test('K6 clean tree after the check (single and batch): a check that leaves file
     const r = c.go(batch);
     assert.match(r.stdout, /check.sh left uncommitted or untracked changes|rc=32/, `batch=${batch}\n${r.stdout}`);
     assert.equal(c.merges().length, 0, `batch=${batch}`); assert.equal(c.state('d1'), 'failed');
+  }
+});
+
+test('clean start (single): files the first PR\'s check leaves behind fail only that PR; the next one merges', () => {
+  const c = real(setup());
+  // only the first PR's check makes a mess: a new file and a changed tracked one
+  writeFileSync(join(c.repo, 'scripts/check.sh'), '#!/usr/bin/env bash\n[[ "$1" == --fast ]] || echo check >> "$KOTONE_TEST_LOG"\nif [[ -e d1.txt ]]; then echo x > left-by-check.txt; echo "# x" >> scripts/deploy.sh; fi\nexit 0\n');
+  git(c.repo, 'add', '.'); git(c.repo, 'commit', '-qm', 'check that leaves files for d1'); git(c.repo, 'push', '-q', 'origin', 'main');
+  c.queue([['d1', 361], ['d2', 362]]);
+  const r = c.go(1);
+  assert.match(r.stdout, /PR 361: failed \(rc=32\)/, r.stdout); assert.equal(c.state('d1'), 'failed');
+  assert.match(r.stdout, /PR 362: merged/, r.stdout);
+  assert.equal(c.merges().length, 1); assert.ok(names(c).includes('d2.txt')); assert.ok(!names(c).includes('left-by-check.txt'));
+});
+
+test('clean start (single): a merge left half done by a stopped runner does not block the next entry', () => {
+  const c = real(setup()); c.queue([['h1', 363]]);
+  const mq = join(c.env.KOTONE_WORKTREES, `${SLUG}-mq`);
+  git(c.repo, 'worktree', 'add', '-q', '--detach', mq, 'origin/main');
+  git(mq, 'checkout', '-q', '--detach', 'origin/task/h1'); writeFileSync(join(mq, 'h1.txt'), 'other'); git(mq, 'commit', '-qam', 'other side');
+  git(mq, 'checkout', '-q', '--detach', 'origin/main'); writeFileSync(join(mq, 'h1.txt'), 'mine'); git(mq, 'add', '.'); git(mq, 'commit', '-qm', 'mine');
+  assert.notEqual(sh(mq, 'git merge HEAD@{2}').status, 0, 'the setup leaves a conflicted merge');
+  const r = c.go(1); assert.match(r.stdout, /PR 363: merged/, r.stdout + r.stderr);
+});
+
+test('clean start: a relative KOTONE_WORKTREES works (new and existing queue worktree)', () => {
+  const c = real(setup()); c.queue([['r1', 366], ['r2', 367]]);
+  const r = c.go(1, { KOTONE_WORKTREES: '../wt' });
+  assert.match(r.stdout, /PR 366: merged/, r.stdout + r.stderr); assert.match(r.stdout, /PR 367: merged/, r.stdout);
+  assert.ok(existsSync(join(c.env.KOTONE_WORKTREES, `${SLUG}-mq`, '.git')));
+});
+
+test('clean start: GIT_DIR, GIT_WORK_TREE and GIT_INDEX_FILE from the caller cannot point the queue at another tree', () => {
+  const c = real(setup()); c.queue([['v1', 368]]);
+  writeFileSync(join(c.repo, 'unsaved.txt'), 'work'); const head = git(c.repo, 'rev-parse', 'HEAD');
+  const env = { ...c.env, KOTONE_MQ_DRYRUN: '', KOTONE_FAKE_ORIGIN: c.origin, KOTONE_FAKE_HEADS: c.heads, KOTONE_FAKE_LOG: c.ghlog, KOTONE_TEST_LOG: c.log };
+  const r = sh(c.repo, `GIT_DIR=${c.repo}/.git GIT_WORK_TREE=${c.repo} GIT_INDEX_FILE=${c.repo}/.git/index scripts/ops/mq.sh run`, env);
+  assert.match(r.stdout, /PR 368: merged/, r.stdout + r.stderr);
+  assert.equal(readFileSync(join(c.repo, 'unsaved.txt'), 'utf8'), 'work'); assert.equal(git(c.repo, 'rev-parse', 'HEAD'), head);
+});
+
+test('clean start guard: a queue path that is not the queue\'s own worktree is refused before any entry starts, and nothing in it is touched', () => {
+  const places = {
+    'a task\'s worktree': (c, mq) => { assert.equal(c.task('claim', 'mq', 'a', 't', 'mq-path').status, 0); assert.equal(c.task('start', 'mq').status, 0); return mq; },
+    'a link to the main checkout': (c, mq) => { symlinkSync(c.repo, mq); return c.repo; },
+    'a plain folder inside another repository': (c, mq) => { git(c.env.KOTONE_WORKTREES, 'init', '-q'); mkdirSync(mq); return mq; },
+    'a separate clone': (c, mq) => { git(c.T, 'clone', '-q', c.origin, mq); return mq; },
+    'a linked worktree of another repository': (c, mq) => { git(c.T, 'clone', '-q', '-b', 'main', c.origin, 'other'); git(join(c.T, 'other'), 'worktree', 'add', '-q', '--detach', mq); return mq; },
+    'a link to a linked worktree without a task marker': (c, mq) => { const wt = join(c.T, 'by-hand'); git(c.repo, 'worktree', 'add', '-q', '--detach', wt); symlinkSync(wt, mq); return wt; },
+  };
+  for (const [what, make] of Object.entries(places)) for (const batch of [1, 2]) {
+    const c = real(setup()); c.queue([['g1', 364], ['g2', 365]]);
+    const dir = make(c, join(c.env.KOTONE_WORKTREES, `${SLUG}-mq`));
+    writeFileSync(join(dir, 'unsaved.txt'), 'work'); const head = sh(dir, 'git rev-parse HEAD').stdout;
+    const r = c.go(batch), at = `${what}, batch=${batch}\n${r.stdout}${r.stderr}`;
+    assert.equal(r.status, 1, at); assert.match(r.stdout, /REFUSED: .*queue's own worktree/, at);
+    assert.equal(readFileSync(join(dir, 'unsaved.txt'), 'utf8'), 'work', at); assert.equal(sh(dir, 'git rev-parse HEAD').stdout, head, at);
+    assert.equal(c.state('g1'), 'queued', at); assert.equal(c.state('g2'), 'queued', at); assert.deepEqual(c.events(), [], at);
   }
 });
 
@@ -1398,4 +1483,101 @@ test('readd: a kept fix-up is recorded with its base; an unreviewable head refre
   c.head = originHead(c, 'rd'); const h2 = c.head; c.say(c.h1); c.stamp(h2);
   const r = c.add(); assert.equal(r.status, 0, r.stdout); assert.equal(c.reviewedLine(), h2); assert.match(c.entry(), new RegExp(`^review-base: ${c.h1}$`, 'm'));
   const h3 = c.more(); c.stamp(h3); const before = c.entry(); const r2 = c.add(); assert.notEqual(r2.status, 0); assert.equal(c.entry(), before);
+});
+
+// ---- docs-only fast lane: KOTONE_MQ_DOCS_ONLY_GLOBS + KOTONE_MQ_LIGHT_CHECK in project.conf ---------------------------
+// main starts with docs/old.md, docs/gone.md, src/keep.txt and CHANGELOG.md. A lane PR is built from { add: {path: text}, rename: [[from, to]], del: [path] }.
+const LANE_CONF = 'KOTONE_MQ_DOCS_ONLY_GLOBS="CHANGELOG.md docs/*"\nKOTONE_MQ_LIGHT_CHECK=\'echo light >> "$KOTONE_TEST_LOG"\'\n';
+function laneSetup(conf = LANE_CONF) {
+  const c = real(setup());
+  for (const [f, t] of [['docs/old.md', 'o\n'], ['docs/gone.md', 'g\n'], ['src/keep.txt', 'k\n'], ['CHANGELOG.md', 'c\n']]) { mkdirSync(dirname(join(c.repo, f)), { recursive: true }); writeFileSync(join(c.repo, f), t); }
+  git(c.repo, 'add', '.'); git(c.repo, 'commit', '-qm', 'seed'); git(c.repo, 'push', '-q', 'origin', 'main');
+  writeFileSync(join(c.repo, 'ops/project.conf'), `KOTONE_SLUG="${SLUG}"\n${conf}`);
+  c.heads = '';
+  c.lanePR = (id, pr, ch) => {
+    assert.equal(c.task('claim', id, 'agent-x', 't', `lane/${id}`).status, 0);
+    assert.equal(c.task('start', id).status, 0);
+    const wt = join(c.env.KOTONE_WORKTREES, `${SLUG}-${id}`);
+    for (const [f, t] of Object.entries(ch.add || {})) { mkdirSync(dirname(join(wt, f)), { recursive: true }); writeFileSync(join(wt, f), t); }
+    for (const [a, b] of ch.rename || []) { mkdirSync(dirname(join(wt, b)), { recursive: true }); git(wt, 'mv', a, b); }
+    for (const f of ch.del || []) git(wt, 'rm', '-q', f);
+    git(wt, 'add', '-A'); git(wt, 'commit', '-qm', id); git(wt, 'push', '-q', 'origin', `task/${id}`);
+    assert.equal(c.mq('add', String(pr), id, 'a', 'no').status, 0);
+    c.heads += `${c.heads ? ',' : ''}${pr}=task/${id}`;
+  };
+  c.logs = () => { const d = join(c.env.KOTONE_OPS_DIR, 'logs'); return readdirSync(d).map((f) => readFileSync(join(d, f), 'utf8')).join('\n'); };
+  c.note = () => runlog(c).map((l) => l[15]);
+  c.comments = () => (existsSync(c.ghlog) ? readFileSync(c.ghlog, 'utf8').split('\n').filter((l) => /STUB comment/.test(l)) : []);
+  return c;
+}
+const laneOk = (c, r, lane, events, why) => {
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.deepEqual(c.events(), events); assert.equal(c.merges().length, c.heads.split(',').length, 'merged');
+  assert.match(c.logs(), new RegExp(`Merge queue: ${lane} check.*${why}`)); assert.match(c.note().join('\n'), new RegExp(`lane: ${lane} \\(.*${why}`));
+  assert.match(c.comments().join('\n'), new RegExp(`Merge queue: ${lane} check.*${why}`));
+};
+test('lane: a PR that only changes docs-only paths takes the light lane; log, run-log note and PR comment say why', () => {
+  const c = laneSetup(); c.lanePR('d1', 71, { add: { 'CHANGELOG.md': 'c2\n', 'docs/new.md': 'n\n' } });
+  const r = c.go(1); laneOk(c, r, 'light', ['light'], 'all 2 changed files are on the docs-only list: CHANGELOG.md, docs/new.md');
+  assert.ok(c.mainFiles().includes('docs/new.md'));
+});
+test('lane: a mixed PR (docs plus code) takes the full lane and names the offending file', () => {
+  const c = laneSetup(); c.lanePR('m1', 72, { add: { 'docs/new.md': 'n\n', 'src/app.js': 'x\n' } });
+  laneOk(c, c.go(1), 'full', ['check'], 'not on the docs-only list: src/app.js');
+});
+test('lane: renaming a docs file to an unlisted path takes the full lane', () => {
+  const c = laneSetup(); c.lanePR('r1', 73, { rename: [['docs/old.md', 'src/old.md']] });
+  laneOk(c, c.go(1), 'full', ['check'], 'not on the docs-only list: src/old.md');
+});
+test('lane: renaming an unlisted file INTO docs takes the full lane (the old path is changed too)', () => {
+  const c = laneSetup(); c.lanePR('r2', 74, { rename: [['src/keep.txt', 'docs/keep.md']] });
+  laneOk(c, c.go(1), 'full', ['check'], 'not on the docs-only list: src/keep.txt');
+});
+test('lane: deleting an unlisted file takes the full lane; deleting a listed doc stays light', () => {
+  const c = laneSetup(); c.lanePR('x1', 75, { del: ['src/keep.txt'] });
+  laneOk(c, c.go(1), 'full', ['check'], 'not on the docs-only list: src/keep.txt');
+  const c2 = laneSetup(); c2.lanePR('x2', 76, { del: ['docs/gone.md'] });
+  laneOk(c2, c2.go(1), 'light', ['light'], 'docs/gone.md');
+});
+test('lane: a missing config takes the full lane, silently (same as before the lane existed)', () => {
+  const c = laneSetup(''); c.lanePR('c0', 76, { add: { 'docs/new.md': 'n\n' } });
+  const r = c.go(1); assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.deepEqual(c.events(), ['check']); assert.equal(c.merges().length, 1); assert.deepEqual(c.note(), ['-']); assert.deepEqual(c.comments(), []);
+});
+test('lane: a half config (list without command, command without list, empty list) takes the full lane and says why (fail safe)', () => {
+  for (const conf of ['KOTONE_MQ_DOCS_ONLY_GLOBS="docs/*"\n', 'KOTONE_MQ_LIGHT_CHECK=\'echo light >> "$KOTONE_TEST_LOG"\'\n', 'KOTONE_MQ_DOCS_ONLY_GLOBS=""\nKOTONE_MQ_LIGHT_CHECK=\'echo light >> "$KOTONE_TEST_LOG"\'\n']) {
+    const c = laneSetup(conf); c.lanePR('c1', 77, { add: { 'docs/new.md': 'n\n' } });
+    laneOk(c, c.go(1), 'full', ['check'], 'no docs-only list and light check configured');
+  }
+});
+test('lane: a symlink on a listed path takes the full lane', () => {
+  const c = laneSetup(); c.lanePR('s1', 78, { add: { 'docs/real.md': 'r\n' } });
+  const wt = join(c.env.KOTONE_WORKTREES, `${SLUG}-s1`); sh(wt, 'ln -s ../src/keep.txt docs/link.md'); git(wt, 'add', '-A'); git(wt, 'commit', '-qm', 'link'); git(wt, 'push', '-q', 'origin', 'task/s1');
+  laneOk(c, c.go(1), 'full', ['check'], 'docs/link.md is a symlink or submodule entry');
+});
+test('lane: the pre-merge hook counts, a hook commit outside the list sends a docs-only PR to the full lane', () => {
+  const c = laneSetup(); addHook(c, 'mq-pre-merge', 'echo v > version.txt; git add version.txt; git commit -qm version');
+  c.lanePR('h1', 79, { add: { 'docs/new.md': 'n\n' } });
+  laneOk(c, c.go(1), 'full', ['check'], 'not on the docs-only list: version.txt');
+});
+test('lane: a failing light check fails the entry, nothing is merged, claim kept', () => {
+  const c = laneSetup('KOTONE_MQ_DOCS_ONLY_GLOBS="docs/*"\nKOTONE_MQ_LIGHT_CHECK="exit 3"\n'); c.lanePR('f1', 80, { add: { 'docs/new.md': 'n\n' } });
+  const r = c.go(1); assert.equal(r.status, 0, r.stdout);
+  assert.equal(c.merges().length, 0); assert.match(readFileSync(join(c.env.KOTONE_OPS_DIR, 'claims', 'f1'), 'utf8'), /state: failed/);
+  assert.match(c.logs(), /CHECK FAILED \(rc=3\)/);
+  assert.equal(runlog(c)[0][8], 'check-failed');
+});
+test('lane: batch of docs-only PRs is light; one code PR in the batch makes the whole batch full', () => {
+  const c = laneSetup(); c.lanePR('b1', 81, { add: { 'docs/a.md': 'a\n' } }); c.lanePR('b2', 82, { add: { 'docs/b.md': 'b\n' } });
+  const r = c.go(2); assert.equal(r.status, 0, r.stdout + r.stderr); assert.deepEqual(c.events(), ['light']); assert.equal(c.merges().length, 2);
+  assert.equal(c.comments().filter((l) => /light check/.test(l)).length, 2);
+  const c2 = laneSetup(); c2.lanePR('b3', 83, { add: { 'docs/a.md': 'a\n' } }); c2.lanePR('b4', 84, { add: { 'src/x.js': 'x\n' } });
+  const r2 = c2.go(2); assert.equal(r2.status, 0, r2.stdout + r2.stderr); assert.deepEqual(c2.events(), ['check']); assert.match(c2.logs(), /not on the docs-only list: src\/x\.js/);
+});
+test('lane: the light lane records no checked tree, so a deploy with KOTONE_MQ_DEPLOY_CHECK=none is refused', () => {
+  const c = laneSetup(); c.lanePR('p1', 85, { add: { 'docs/new.md': 'n\n' } });
+  assert.equal(c.mq('remove', '85').status, 0); assert.equal(c.mq('add', '85', 'p1', 'a', 'yes').status, 0);
+  const r = c.go(1, { KOTONE_MQ_DEPLOY_CHECK: 'none' });
+  assert.deepEqual(c.events(), ['light']); assert.match(r.stdout + r.stderr, /DEPLOY|deploy/);
+  assert.ok(!c.events().includes('deploy'), 'no deploy ran');
 });
