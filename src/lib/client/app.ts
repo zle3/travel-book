@@ -197,9 +197,9 @@ export async function start(): Promise<void> {
     if (withList && hoodFile) {
       const counts = hoodCounts();
       const rows = hoodFile.hoods.map((h) => `<li><button class="hrow" data-act="hood" data-hood="${h.s}" data-fk="h:${h.s}" type="button"><span class="rn">${esc(h.n)}</span><span class="hc">${counts.get(h.s) ?? 0}<span class="vh"> places</span></span>${icon("u-chev-r")}</button></li>`).join("");
-      list = `<h4 class="hsh"><button class="htog" data-act="hoodsToggle" data-fk="htog" aria-expanded="${hoodsOpen}" aria-controls="hlist" type="button">Neighborhoods<span class="hn2">${hoodFile.hoods.length}</span>${icon("u-chev-r")}</button></h4><ul class="hlist" id="hlist"${hoodsOpen ? "" : " hidden"}>${rows}</ul>`;
+      list = `<h3 class="hsh"><button class="htog" data-act="hoodsToggle" data-fk="htog" aria-expanded="${hoodsOpen}" aria-controls="hlist" type="button">Neighborhoods<span class="hn2">${hoodFile.hoods.length}</span>${icon("u-chev-r")}</button></h3><ul class="hlist" id="hlist"${hoodsOpen ? "" : " hidden"}>${rows}</ul>`;
     }
-    return `<section class="gsec sfsec" aria-label="San Francisco"><h3 class="gh">San Francisco</h3>${cards}${list}</section>`;
+    return `<section class="gsec sfsec" aria-label="San Francisco"><h2 class="gh">San Francisco</h2>${cards}${list}</section>`;
   }
   function hoodHeadHtml(): string {
     return `<div class="hhead"><h2 id="hoodTitle" data-fk="hoodtitle" tabindex="-1">${esc(hoodName())} · ${plural(ordered.length)}</h2><button class="ibtn hx" data-act="hoodClear" aria-label="Clear ${esc(hoodName())}, show all of San Francisco" type="button">${icon("u-close")}</button></div>`;
