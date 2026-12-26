@@ -8,10 +8,10 @@
 import { preview } from "astro";
 import fs from "node:fs";
 import net from "node:net";
-import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { chromium } from "playwright";
+import { chromiumPath } from "./browser.mjs";
 
 const argv = process.argv.slice(2);
 const distFlag = argv.indexOf("--dist");
@@ -33,21 +33,6 @@ if (raceFiles.length === 0) {
 if (!fs.existsSync(path.join(dist, "index.html"))) {
   console.error("races: dist/index.html missing; run `npx astro build` first");
   process.exit(1);
-}
-
-// Use any locally installed Playwright Chromium (avoids re-downloading per worktree).
-function findChromium() {
-  if (process.env.PW_CHROMIUM) return process.env.PW_CHROMIUM;
-  const cache = path.join(os.homedir(), ".cache/ms-playwright");
-  if (!fs.existsSync(cache)) return undefined;
-  const dirs = fs.readdirSync(cache).filter((d) => /^chromium(_headless_shell)?-\d+$/.test(d)).sort((a, b) => Number(b.split("-").pop()) - Number(a.split("-").pop()));
-  for (const d of dirs) {
-    for (const rel of ["chrome-headless-shell-linux64/chrome-headless-shell", "chrome-linux/headless_shell", "chrome-linux64/chrome", "chrome-linux/chrome"]) {
-      const p = path.join(cache, d, rel);
-      if (fs.existsSync(p)) return p;
-    }
-  }
-  return undefined;
 }
 
 // Free port: RACES_PORT override, else let the OS pick one (bind port 0).
@@ -83,7 +68,7 @@ try {
   const live = Buffer.from(await (await fetch(base + "/")).arrayBuffer());
   if (live.length !== distIndex.length || titleOf(live) !== titleOf(distIndex)) throw new Error(`port ${PORT} is serving a different site than ${dist}; refusing to test it`);
 
-  browser = await chromium.launch({ executablePath: findChromium() });
+  browser = await chromium.launch({ executablePath: chromiumPath(chromium) });
   for (const file of raceFiles) {
     const name = file.replace(/\.race\.mjs$/, "");
     const mod = await import(pathToFileURL(path.join(racesDir, file)).href);

@@ -8,10 +8,10 @@
 import { preview } from "astro";
 import fs from "node:fs";
 import net from "node:net";
-import os from "node:os";
 import path from "node:path";
 import { chromium } from "playwright";
 import { axeProblems } from "./axe.mjs";
+import { chromiumPath } from "./browser.mjs";
 import { smallTapTargets } from "./taps.mjs";
 
 const argv = process.argv.slice(2);
@@ -40,21 +40,6 @@ for (const r of routes) {
     const file = target.endsWith("/") ? path.join(dist, target, "index.html") : path.join(dist, target);
     if (!fs.existsSync(file) && !fs.existsSync(path.join(dist, target, "index.html"))) failures.push(`static ${r}: redirect target ${target} is missing from dist`);
   }
-}
-
-// Use any locally installed Playwright Chromium (avoids re-downloading per worktree).
-function findChromium() {
-  if (process.env.PW_CHROMIUM) return process.env.PW_CHROMIUM;
-  const cache = path.join(os.homedir(), ".cache/ms-playwright");
-  if (!fs.existsSync(cache)) return undefined;
-  const dirs = fs.readdirSync(cache).filter((d) => /^chromium(_headless_shell)?-\d+$/.test(d)).sort((a, b) => Number(b.split("-").pop()) - Number(a.split("-").pop()));
-  for (const d of dirs) {
-    for (const rel of ["chrome-headless-shell-linux64/chrome-headless-shell", "chrome-linux/headless_shell", "chrome-linux64/chrome", "chrome-linux/chrome"]) {
-      const p = path.join(cache, d, rel);
-      if (fs.existsSync(p)) return p;
-    }
-  }
-  return undefined;
 }
 
 // Free port: SMOKE_PORT override, else let the OS pick one (bind port 0).
@@ -86,7 +71,7 @@ if (!up) await die(`server on port ${PORT} never answered`);
 const live = Buffer.from(await (await fetch(base + "/")).arrayBuffer());
 if (live.length !== distIndex.length || titleOf(live) !== titleOf(distIndex)) await die(`port ${PORT} is serving a different site than ${dist} (title "${titleOf(live)}" vs "${titleOf(distIndex)}", ${live.length} vs ${distIndex.length} bytes); refusing to test it`);
 
-const browser = await chromium.launch({ executablePath: findChromium() });
+const browser = await chromium.launch({ executablePath: chromiumPath(chromium) });
 const views = [
   { name: "desktop/light", viewport: { width: 1280, height: 900 }, colorScheme: "light" },
   { name: "phone/dark", viewport: { width: 390, height: 844 }, colorScheme: "dark" },
