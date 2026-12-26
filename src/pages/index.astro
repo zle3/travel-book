@@ -41,6 +41,7 @@ const first = features
       <button data-act="tab" data-tab="shows" type="button"><Icon name="u-shows" />Shows</button>
       <button data-act="tab" data-tab="picks" type="button"><Icon name="u-heart" />Picks<span class="counter"><span class="pill" data-picks-pill>0</span></span></button>
     </nav>
+    <section class="page side" id="shows" aria-label="Shows" aria-hidden="true" tabindex="-1"></section>
 
     <div class="panel" id="panel">
       <header class="top" id="top">
@@ -119,7 +120,6 @@ const first = features
       <div class="dense" id="dense" role="status"><button class="dtx" data-act="dense" type="button">Lots here.&nbsp;<span>Filter or zoom in to see icons</span></button><button class="dx" data-act="denseX" aria-label="Dismiss" type="button"><Icon name="u-close" /></button></div>
     </div>
     <div class="peek" id="peek" role="dialog" aria-label="Place" aria-hidden="true"><div class="pk-track" id="pkTrack"></div></div>
-    <section class="page side" id="shows" aria-label="Shows" aria-hidden="true"></section>
   </main>
   <div class="scrim" id="scrim"></div>
   <section class="msheet tall" id="filtersSheet" role="dialog" aria-modal="true" aria-label="Filters" aria-hidden="true" tabindex="-1"><div class="gr"><i></i></div><div class="mhost" id="filtersHost"></div></section>

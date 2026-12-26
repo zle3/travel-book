@@ -9,6 +9,13 @@ interface Show extends ShowLike { url: string; price: string; age: string; live?
 const REGIONS: [string, string][] = [["bayarea", "Bay Area"], ["seattle", "Seattle"], ["losangeles", "Los Angeles"]];
 const RANGES: [Range, string][] = [["today", "Today"], ["weekend", "This weekend"], ["week", "Next 7 days"], ["all", "All upcoming"]];
 
+/** A selector that finds the same control again after the page is drawn anew. */
+const focusKey = (el: HTMLElement): string => {
+  if (el.id) return `#${el.id}`;
+  const href = el.getAttribute("href");
+  return href ? `a[href="${CSS.escape(href)}"]` : Object.entries(el.dataset).map(([k, v]) => `[data-${k}="${CSS.escape(v ?? "")}"]`).join("") || "[data-tab=places]";
+};
+
 export function initShows(app: App): void {
   const host = $("#shows");
   let region = "bayarea", range: Range = "week", q = "";
@@ -47,11 +54,13 @@ export function initShows(app: App): void {
     const status = state === "loading" ? `<div class="empty"><b>Loading shows…</b></div>`
       : state === "error" ? `<div class="empty"><b>Couldn't load shows.</b>The listing could not be reached right now.<button class="btn" data-act="showsRetry" type="button">Try again</button></div>`
       : !list.length ? `<div class="empty"><b>No shows match.</b>Try another day range, region or search.</div>` : "";
+    const had = host.contains(document.activeElement) ? focusKey(document.activeElement as HTMLElement) : null;   // the page is drawn again when listings arrive
     host.innerHTML = `<div class="shead2"><h2>Shows coming up</h2><button class="ibtn" data-act="tab" data-tab="places" aria-label="Close shows" type="button">${icon("u-close")}</button></div>
 <div class="showsbar"><div class="seg" role="group" aria-label="Region">${REGIONS.map(([k, l]) => `<button data-act="region2" data-r="${k}" aria-pressed="${region === k}" type="button">${l}</button>`).join("")}</div>
 <div class="search flat"><label class="vh" for="sq">Search shows</label>${icon("u-search")}<input id="sq" type="search" placeholder="Search shows, venues, genres" value="${esc(q)}" autocomplete="off" /></div>
 <div class="cw rng" role="group" aria-label="Date range">${RANGES.map(([k, l]) => `<button class="chip" data-act="range" data-range="${k}" aria-pressed="${range === k}" type="button">${l}</button>`).join("")}</div></div>
 <div class="shows" aria-live="polite">${status}${rows}<p class="credit-l">Listings from <a href="https://19hz.info" target="_blank" rel="noopener">19hz.info</a>, fetched by this site and cached for about an hour.</p></div>`;
+    if (had) (host.querySelector<HTMLElement>(had) ?? $<HTMLElement>("[data-tab=places]", host)).focus({ preventScroll: true });
   }
 
   host.addEventListener("click", (e) => {
@@ -71,9 +80,11 @@ export function initShows(app: App): void {
     n.focus();
     n.setSelectionRange(pos, pos);
   });
-  window.addEventListener("tb:shows", () => {
+  const open = (): void => {
     if (!regionSet) region = regionFor(app.view.lng, app.view.lat);
     if (state === "idle" || state === "error" || !cache.has(region)) void load(); else render();
-  });
+  };
+  window.addEventListener("tb:shows", open);
+  if (host.classList.contains("on")) open();   // opened before this script had arrived
   window.addEventListener("tb:live", () => { if (host.classList.contains("on")) render(); });
 }

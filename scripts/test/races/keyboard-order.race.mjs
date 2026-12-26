@@ -10,7 +10,7 @@ export default async function (page, base) {
       const p = await ctx.newPage();
       await p.route("**/api/**", (r) => r.fulfill({ status: 503, body: "{}" }));
       await p.goto(base + "/", { waitUntil: "load" });
-      await p.locator("#qr2 .chip").first().waitFor();
+      await p.locator("#qr1 .chip").waitFor({ state: "attached" });   // drawn by the script, so the page reacts now
       const on = (sel) => p.evaluate((s) => document.activeElement?.matches(s) ?? false, sel);
       let presses = 0;
       while (presses < 20 && !(await on(picks))) { await p.keyboard.press("Tab"); presses++; }

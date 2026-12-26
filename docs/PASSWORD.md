@@ -57,7 +57,7 @@ These stay on whether the gate is on or off: search indexing is off by owner dec
 
 The switch is `GATE_DISABLED` in `wrangler.jsonc`: `"1"` is off (now), `"0"` is on. It takes effect with the next deploy. Only the owner decides this; an agent makes the change.
 
-Before turning it on, set both secrets (section 1), or every visitor sees the "not configured" page.
+Before turning it on, set `SITE_PASSWORD` (section 1, step 3), or every visitor sees the "not configured" page. `GATE_SECRET` (step 4) is optional: without it the sign-in cookies are signed with a key made from the password alone.
 
 ## Troubleshooting
 

@@ -464,14 +464,17 @@ ${cfg.manifest.hasBeen ? `<label class="sw"><span class="nm">Hide places I have 
   }
 
   // ---------- tabs
-  let tab: "places" | "shows" | "picks" = "places";
+  let tab: "places" | "shows" | "picks" = "places", showsOpener: HTMLElement | null = null;
   app.showTab = (t) => {
     if (t === "picks") { app.openSheet("picksSheet"); return; }
     tab = t;
-    const shows = $("#shows");
+    const shows = $("#shows"), opening = t === "shows" && !shows.classList.contains("on"), leaving = t !== "shows" && shows.contains(document.activeElement);
+    if (opening) showsOpener = document.activeElement as HTMLElement | null;
     shows.classList.toggle("on", t === "shows"); shows.setAttribute("aria-hidden", String(t !== "shows"));
     $$("#bar [data-tab]").forEach((b) => b.setAttribute("aria-current", String(b.dataset.tab === t)));
     if (t === "shows") window.dispatchEvent(new CustomEvent("tb:shows"));
+    if (opening) ($("[data-tab=places]", shows) ?? shows).focus({ preventScroll: true });   // still empty right after the page load: the first draw moves it on
+    else if (leaving) showsOpener?.focus({ preventScroll: true });   // the page is hidden now, with whatever had the focus
   };
   app.addLive = (list) => {
     for (const p of list) { if (app.byId.has(p.id)) continue; app.places.push(p); app.byId.set(p.id, p); }
