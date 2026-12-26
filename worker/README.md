@@ -31,7 +31,7 @@ Limits to know: the bot list is a deterrent only. A scraper that sends a browser
 npx wrangler secret put SITE_PASSWORD
 openssl rand -hex 32 | npx wrangler secret put GATE_SECRET
 ```
-`GATE_SECRET` signs session cookies. If absent, the key is derived from `SITE_PASSWORD`. Rotating either signs everyone out. Local dev: `SITE_PASSWORD=...` and `GATE_SECRET=...` in `.dev.vars` (gitignored).
+Session cookies are signed with a key made from `GATE_SECRET` and `SITE_PASSWORD` together (from `SITE_PASSWORD` alone if `GATE_SECRET` is absent), so changing either signs everyone out. Local dev: `SITE_PASSWORD=...` and `GATE_SECRET=...` in `.dev.vars` (gitignored).
 
 ## The gate is permanent by default
 `GATE_DISABLED=1` exists in the code (it opens the whole site), but a new project does not use it. Turning the gate off is an owner decision recorded in `ops/OPERATIONS.md`; agents never set it.

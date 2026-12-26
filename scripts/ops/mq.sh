@@ -34,6 +34,8 @@
 # Single flow guard: origin/main is fetched and must still equal the main that was merged in and checked, and merging the head into it must
 # give the checked tree, immediately before EVERY `gh pr merge` attempt (also the retries). A moved main restarts the entry from the top
 # (re-merge main, re-check; up to 3 attempts). After check.sh (both flows) HEAD must be unchanged and the tree clean (rc 27 / 32).
+# Clean start: every entry and batch first resets the queue worktree (<worktrees>/<slug>-mq) to a clean origin/main, so files one PR's check
+# left behind never fail the next PR. `run` refuses to start when that path is not the queue's own worktree (rc 33 inside an entry).
 # Per entry: fixed worktree -> checkout PR head -> merge origin/main in -> scripts/check.sh (full)
 #            -> push -> gh pr merge --match-head-commit -> optional production deploy -> release task.
 # After the push we poll `gh pr view` until GitHub reports our pushed commit as headRefOid and mergeable != UNKNOWN
@@ -49,8 +51,9 @@
 #   1. Review gate: the PR must carry a comment whose body is EXACTLY `reviewed <sha>`, <sha> = the PR's CURRENT 40-char head
 #      commit (a kotone-reviewer pass; any later push makes it stale). If gh cannot be read, the add is refused.
 #      KOTONE_MQ_REQUIRE_REVIEW (project.conf or env, default 1; only the value 0 turns the gate off).
-#      The lead may waive ONE PR with env KOTONE_MQ_REVIEW_WAIVE=<pr> (printed as a WARNING). `add` records the reviewed sha
-#      (or WAIVED / OFF) in the entry as `reviewed:`; `run` re-verifies it per entry/batch member (rc 29): the PR's head must be that
+#      The lead may waive ONE PR with env KOTONE_MQ_REVIEW_WAIVE=<pr> (printed as a WARNING), for its CURRENT head only:
+#      a later commit needs a review or a new waiver. `add` records that sha (or OFF) in the entry as `reviewed:`, plus `waived: yes`;
+#      `run` re-verifies it per entry/batch member (rc 29): the PR's head must be that
 #      sha or a commit the runner itself pushed (`pushed:` lines, so transient retries work). New commits after `add` = refused, claim
 #      `failed`, re-add after a fresh review. An entry recorded OFF/without `reviewed:` is refused while the gate is on.
 #      Loud stderr WARNINGs on add/run: REQUIRE_REVIEW=0, REVIEW_WAIVE set, KOTONE_MQ_GH set without an isolated KOTONE_OPS_DIR, and
@@ -63,6 +66,17 @@
 #   KOTONE_OPS_DIR. It may modify and COMMIT files (version numbers, changelog fragments); it must leave the tree clean (no uncommitted
 #   or untracked files) and only add commits on top, otherwise the entry/batch is aborted. Non-zero = entry fails (claim kept,
 #   PR open; in a batch: the batch falls back to singles). Its commits are checked and pushed together with the PR head.
+# Check lane (docs-only fast lane): KOTONE_MQ_DOCS_ONLY_GLOBS (space separated bash patterns, `*` also matches `/`, like the fix-up globs) and
+#   KOTONE_MQ_LIGHT_CHECK (a shell command, run with `bash -c` in the queue worktree in place of scripts/check.sh), both ONLY in project.conf (the main
+#   checkout's copy; a PR cannot change its own list, and the environment does not count).
+#   After the pre-merge hook, if EVERY path the entry changes is on the list the light check runs
+#   instead of the full check. The paths are the union of (a) the PR head against its merge base with origin/main and (b) origin/main against the
+#   final checked head (so pre-merge hook commits count), listed with renames split into delete + add: both the old and the new path must match.
+#   Anything else is the full check: a path off the list (deleted or renamed ones included), a symlink or submodule entry, a diff that cannot be
+#   read, an empty change set, or a missing/empty list or command (fail safe). In a batch all PRs together must qualify. Every other step is the
+#   same in both lanes (merge main in, pre-merge hook, review-sha checks, tree/clean guards, --match-head-commit). The lane and why (the files) go
+#   into the entry's log, the run-log note and a comment on the PR ("Merge queue: <lane> check ..."). The light lane does NOT record the checked
+#   tree, so KOTONE_MQ_DEPLOY_CHECK=none refuses a deploy after it (the tree was not fully checked).
 # Deploy: KOTONE_MQ_DEPLOY_CHECK (fast default | full | none, project.conf or env) picks the check before a production deploy; none skips it only
 #   while origin/main's tree equals the tree the queue fully checked. KOTONE_MQ_DEPLOY_ARG (default production) is deploy.sh's first argument.
 # Batching: KOTONE_MQ_BATCH=N (project.conf or env; default 1 = exactly the per-entry flow below). With N>1 `run` takes up to N
@@ -92,6 +106,7 @@ MQLOG="${KOTONE_MQ_LOG:-$OPS_DIR/mq-log}"
 REQUIRE_FAST_STAMP="${KOTONE_MQ_REQUIRE_FAST_STAMP:-0}"   # only the exact value 1 turns the stamp requirement on
 FIXUP_TEST_GLOBS="${KOTONE_MQ_FIXUP_TEST_GLOBS:-}"; FIXUP_DOC_GLOBS="${KOTONE_MQ_FIXUP_DOC_GLOBS:-}"; FIXUP_MAX_LINES="${KOTONE_MQ_FIXUP_MAX_LINES:-40}"
 [[ "$FIXUP_MAX_LINES" =~ ^[0-9]+$ ]] || { echo "WARNING: KOTONE_MQ_FIXUP_MAX_LINES='$FIXUP_MAX_LINES' is not a number; using 40" >&2; FIXUP_MAX_LINES=40; }
+LANE_GLOBS="$KOTONE_MQ_DOCS_ONLY_GLOBS"; LIGHT_CHECK="$KOTONE_MQ_LIGHT_CHECK"; LANE=full; LANE_WHY=""
 FIXUP_REPO="$ROOT"; FIXUP_NOTE=""   # run sets FIXUP_REPO to the queue worktree and FIXUP_NOTE to a per-entry note file
 warn() { echo "WARNING: $*" >&2; }
 # Safety switches announce themselves once per add/run, on stderr. "Test mode" = an isolated KOTONE_OPS_DIR.
@@ -150,16 +165,18 @@ find_hook() {
   done; return 1
 }
 # review_gate <pr>: rc 0 only when a comment is exactly `reviewed <current head sha>`; every error path refuses.
-# It sets REVIEWED_SHA (the reviewed head, WAIVED or OFF), which `add` records in the entry for `run` to re-verify.
-REVIEWED_SHA=""; REVIEW_BASE=""; REVIEW_FIXUP=""; REVIEW_HEAD=""
+# It sets REVIEWED_SHA (the reviewed or waived head, or OFF) and REVIEW_WAIVED (yes or empty), which `add` records in the entry
+# for `run` to re-verify.
+REVIEWED_SHA=""; REVIEW_WAIVED=""; REVIEW_BASE=""; REVIEW_FIXUP=""; REVIEW_HEAD=""
 review_gate() {
   local pr="$1" head bodies
-  REVIEW_BASE=""; REVIEW_FIXUP=""; REVIEW_HEAD=""
+  REVIEW_BASE=""; REVIEW_FIXUP=""; REVIEW_HEAD=""; REVIEW_WAIVED=""
   [[ "$REQUIRE_REVIEW" == 0 ]] && { REVIEWED_SHA=OFF; return 0; }
-  if [[ "${KOTONE_MQ_REVIEW_WAIVE:-}" == "$pr" ]]; then echo "WARNING: review gate waived for PR $pr (KOTONE_MQ_REVIEW_WAIVE)"; REVIEWED_SHA=WAIVED; return 0; fi
   head="$("$GH" pr view "$pr" --json headRefOid -q .headRefOid 2>&1)" || { echo "REFUSED: cannot read the head of PR $pr from GitHub: $head"; return 1; }
   [[ "$head" =~ ^[0-9a-f]{40}$ ]] || { echo "REFUSED: GitHub did not return a 40-char head commit for PR $pr (got: ${head:0:80})"; return 1; }
   REVIEW_HEAD="$head"
+  if [[ "${KOTONE_MQ_REVIEW_WAIVE:-}" == "$pr" ]]; then
+    echo "WARNING: review gate waived for PR $pr at $head (KOTONE_MQ_REVIEW_WAIVE)"; REVIEWED_SHA="$head"; REVIEW_WAIVED=yes; return 0; fi
   bodies="$("$GH" pr view "$pr" --json comments -q '.comments[].body|@json' 2>&1)" || { echo "REFUSED: cannot read the comments of PR $pr from GitHub: ${bodies:0:200}"; return 1; }
   if ! grep -Fxq -- "\"reviewed $head\"" <<<"$bodies"; then
     local why="" cand
@@ -216,13 +233,14 @@ fixup_ok() {
 # verify_reviewed <entry file> <PR head now>: run-time re-check of the reviewed-sha gate. rc 0 ok, 29 refused. The PR head must be the
 # reviewed commit recorded at `add`, or a commit this runner pushed itself (recorded as `pushed:` lines, so transient retries work).
 verify_reviewed() {
-  local f="$1" cur="$2" rv pr; rv="$(f_get "$f" reviewed)"; pr="$(f_get "$f" pr)"
+  local f="$1" cur="$2" rv pr what="the reviewed commit is"; rv="$(f_get "$f" reviewed)"; pr="$(f_get "$f" pr)"
+  [[ -z "$(f_get "$f" waived)" ]] || what="the waiver is for"
   case "$rv" in
     "") [[ "$REQUIRE_REVIEW" == 0 ]] && return 0
         echo "REFUSED: queue entry for PR $pr records no review (queued before reviews were recorded). Re-add it after a kotone-reviewer pass."; return 29 ;;
     OFF) [[ "$REQUIRE_REVIEW" == 0 ]] && return 0
         echo "REFUSED: PR $pr was queued while the review gate was off, and it is on now. Re-add it after a kotone-reviewer pass."; return 29 ;;
-    WAIVED) return 0 ;;
+    WAIVED) echo "REFUSED: the waiver of PR $pr names no commit (queued before waivers were bound to one). Re-add it after a kotone-reviewer pass or with a new waiver."; return 29 ;;
   esac
   [[ "$cur" =~ ^[0-9a-f]{40}$ ]] || { echo "REFUSED: cannot read the current head of PR $pr from GitHub (got: ${cur:0:80}); not merging unreviewed code."; return 29; }
   [[ "$cur" == "$rv" ]] && return 0
@@ -233,7 +251,7 @@ verify_reviewed() {
     [[ -z "$FIXUP_NOTE" ]] || echo "$pr: $fx" >>"$FIXUP_NOTE"
     return 0
   fi
-  echo "REFUSED: PR $pr head is $cur but the reviewed commit is $rv: new commits after it was queued. Get a fresh 'reviewed <sha>' comment and re-add the PR."
+  echo "REFUSED: PR $pr head is $cur but $what $rv: new commits after it was queued. Get a fresh 'reviewed <sha>' comment and re-add the PR."
   fixup_enabled && echo "(fix-up rule did not apply: $fx)"
   return 29
 }
@@ -295,7 +313,7 @@ readd_queued() {
   fi
   cat "$gout"; rm -f "$gout"
   k="$(q_sorted | grep -nFx -- "$f" | cut -d: -f1)"
-  if [[ "$REVIEWED_SHA" == "$old" && "$REVIEW_BASE" == "$(f_get "$f" review-base)" ]]; then
+  if [[ "$REVIEWED_SHA" == "$old" && "$REVIEW_BASE" == "$(f_get "$f" review-base)" && "$REVIEW_WAIVED" == "$(f_get "$f" waived)" ]]; then
     echo "$tag: nothing changed (reviewed commit ${old:0:12} is current), position $k"; return 0
   fi
   fast_stamp_gate "$pr" || { echo "$tag: nothing changed."; return 1; }
@@ -304,6 +322,7 @@ readd_queued() {
   f_set "$f" reviewed "$REVIEWED_SHA" || { echo "$tag: cannot update the entry; nothing changed."; return 1; }
   if [[ -n "$REVIEW_BASE" ]]; then f_set "$f" review-base "$REVIEW_BASE" && f_set "$f" fixup "$REVIEW_FIXUP"
   else f_del "$f" review-base && f_del "$f" fixup; fi || { echo "ERROR: $tag, reviewed updated but the fix-up lines could not be reset; check the entry"; return 1; }
+  if [[ -n "$REVIEW_WAIVED" ]]; then f_set "$f" waived yes; else f_del "$f" waived; fi || { echo "ERROR: $tag, reviewed updated but the waived line could not be; check the entry"; return 1; }
   echo "$tag: reviewed commit updated ${old:0:12} -> ${REVIEWED_SHA:0:12}, position $k"
 }
 do_add() {
@@ -320,6 +339,7 @@ do_add() {
   last="$(q_sorted | tail -1)"; n=1; [[ -n "$last" ]] && n=$(( $(f_get "$last" order) + 1 ))
   f="$OPS_DIR/queue/pr$pr"; [[ -e "$f" ]] && f="$f.$(date +%s%N)"
   printf 'pr: %s\ntask: %s\nagent: %s\ndeploy: %s\nqueued: %s\norder: %s\nreviewed: %s\n' "$pr" "$id" "$agent" "$deploy" "$(date -Is)" "$n" "$REVIEWED_SHA" | atomic_write "$f"
+  [[ -z "$REVIEW_WAIVED" ]] || f_set "$f" waived yes
   [[ -z "$REVIEW_BASE" ]] || { f_set "$f" review-base "$REVIEW_BASE"; f_set "$f" fixup "$REVIEW_FIXUP"; }
   if [[ "$prio" == yes ]]; then
     f_set "$f" priority yes
@@ -351,7 +371,6 @@ do_move() {
 do_remove() { local f id; f="$(qfile "$1")" || { echo "PR $1 not in queue"; return 1; }
   id="$(f_get "$f" task)"; [[ "$(get_state "$id")" == merging ]] && { echo "PR $1 is merging now"; return 1; }
   rm -f "$f"; [[ "$(get_state "$id")" == queued ]] && set_state "$id" started "dequeued PR $1"; echo "removed PR $1 from the queue"; }
-do_state() { set_state "$@"; }
 
 # contained_reason <state> <head-branch> <head-oid>: run inside the mq worktree after `git fetch`. Prints why the PR adds nothing
 # to origin/main (rc 0), else rc 1. Covers stacked/contained PRs: GitHub says MERGED, the head is an ancestor of main, or every
@@ -434,6 +453,29 @@ deploy_prod() {
   )
 }
 
+# queue_worktree_ok: is $MQ the queue's own worktree? The clean start below throws away whatever is uncommitted there, so it must be a
+# real folder (no link), the top of a linked worktree of THIS repository, and not a task's. rc 0 yes; 1 no (the reason is printed).
+queue_worktree_ok() {
+  local why="" top gd cd own
+  top="$(git -C "$MQ" rev-parse --path-format=absolute --show-toplevel 2>/dev/null || true)"
+  gd="$(git -C "$MQ" rev-parse --path-format=absolute --git-dir 2>/dev/null || true)"
+  cd="$(git -C "$MQ" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
+  own="$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
+  if [[ -L "$MQ" ]]; then why="it is a link"
+  elif [[ -z "$top" || "$top" != "$(cd "$MQ" && pwd -P)" ]]; then why="it is not the top of a git worktree"
+  elif [[ -z "$own" || "$cd" != "$own" ]]; then why="it belongs to another repository"
+  elif [[ "$gd" == "$cd" ]]; then why="it is a main checkout"
+  elif [[ -e "$MQ/.kotone-task" ]]; then why="it is the worktree of task $(head -1 "$MQ/.kotone-task")"; fi
+  [[ -z "$why" ]] || { echo "REFUSED: $MQ is not the queue's own worktree: $why. Nothing in it was changed."; return 1; }
+}
+# clean_start: both flows begin here. Puts the queue worktree on a clean origin/main, whatever an earlier entry's check or a stopped
+# runner left there (files, edits, a half-done merge). Git-ignored files stay (build caches). rc 0 ok, 33 refused or failed.
+clean_start() {
+  queue_worktree_ok || return 33
+  git -C "$MQ" checkout -q -f --detach origin/main && git -C "$MQ" reset -q --hard && git -C "$MQ" clean -fdq \
+    || { echo "cannot clean the queue worktree $MQ"; return 33; }
+}
+
 # batch_guard <i>: tree-equality guard for batch entry i (0-based); needs BASE, pushed[], heads, H, HT from batch_body. Fresh fetch,
 # then main must be exactly what we expect, and merging the head into it must give exactly the head's tree. rc 0 only if all hold.
 batch_guard() {
@@ -493,14 +535,14 @@ batch_restore() {
 }
 # batch_body <merged-file> <pr...>: the whole batch in the queue worktree (run it in a `( set -e; ... )` subshell). Appends each PR number
 # to <merged-file> right after GitHub merged it. Exit codes: 20 not open/contained/stale, 21 conflict, 24/25/26 hook, 27 check altered HEAD,
-# 28 push, 30 guard, check/merge rc otherwise. Nonzero always means "fall back to singles" for whatever is not in <merged-file>.
+# 28 push, 30 guard, 33 no clean start, check/merge rc otherwise. Nonzero always means "fall back to singles" for whatever is not in <merged-file>.
 batch_body() {
   BF="$1"; shift
-  local n=$# i pr info pst head hoid why pre rc
+  local n=$# i pr info pst head hoid tip why pre rc
   # globals (not local): batch_restore runs as the EXIT trap of this subshell and needs them
   prs=("$@"); heads=(); cs=(); pushed=(); orig=(); attempted=()
   cd "$MQ"; git fetch -q origin
-  git checkout -q -f --detach origin/main; git reset -q --hard; git clean -fdq
+  clean_start || exit $?
   BASE="$(git rev-parse origin/main)"
   for ((i=0; i<n; i++)); do
     pr="${prs[i]}"
@@ -508,11 +550,11 @@ batch_body() {
     IFS=$'\t' read -r pst head hoid <<<"$info"
     [[ "$pst" == OPEN && -n "$head" ]] || { echo "PR $pr is not open (state=${pst:-?}); batch aborted"; exit 20; }
     if why="$(contained_reason "$pst" "$head" "$hoid")"; then echo "PR $pr looks contained in main ($why); batch aborted"; exit 20; fi
-    git rev-parse -q --verify "origin/$head^{commit}" >/dev/null || { echo "origin/$head not found; batch aborted"; exit 20; }
-    [[ -z "$hoid" || "$(git rev-parse "origin/$head")" == "$hoid" ]] || { echo "PR $pr: GitHub head $hoid != fetched origin/$head; batch aborted"; exit 20; }
+    tip="$(git rev-parse -q --verify "origin/$head^{commit}")" || { echo "origin/$head not found; batch aborted"; exit 20; }   # read once, as in the one-PR flow
+    [[ -z "$hoid" || "$tip" == "$hoid" ]] || { echo "PR $pr: GitHub head $hoid != fetched origin/$head; batch aborted"; exit 20; }
     verify_reviewed "${BFILES[i]}" "$hoid" || exit 29
-    heads+=("$head"); orig+=("$(git rev-parse "origin/$head")")
-    git merge -q --no-edit "origin/$head" || { git merge --abort 2>/dev/null || true; echo "CONFLICT merging PR $pr ($head) into the batch"; exit 21; }
+    heads+=("$head"); orig+=("$tip")
+    git merge -q -m "Merge remote-tracking branch 'origin/$head'" "$tip" || { git merge --abort 2>/dev/null || true; echo "CONFLICT merging PR $pr ($head) into the batch"; exit 21; }
     cs+=("$(git rev-parse HEAD)")
     if [[ $i -gt 0 && "${cs[i]}" == "${cs[i-1]}" ]]; then echo "PR $pr adds nothing to the batch; batch aborted"; exit 20; fi
   done
@@ -521,10 +563,11 @@ batch_body() {
   git merge-base --is-ancestor "$pre" HEAD || { echo "PRE-MERGE HOOK moved HEAD off the assembled batch"; exit 26; }
   H="$(git rev-parse HEAD)"; HT="$(git rev-parse 'HEAD^{tree}')"
   cst0=$SECONDS
-  KOTONE_MQ=1 ./scripts/check.sh || { rc=$?; echo "$((SECONDS - cst0))" >"$BF.check"; echo "CHECK FAILED (rc=$rc): not pushing or merging"; exit "$rc"; }
+  lane_decide "$BASE" "$H" "${orig[@]}"; lane_announce "$BF.lane" "${prs[@]}"
+  run_lane_check || { rc=$?; echo "$((SECONDS - cst0))" >"$BF.check"; echo "CHECK FAILED (rc=$rc): not pushing or merging"; exit "$rc"; }
   echo "$((SECONDS - cst0))" >"$BF.check"
   clean_after_check "$H" || exit $?
-  record_checked
+  [[ "$LANE" == light ]] || record_checked
   echo "batch checked: $H (tree $HT)"
   if [[ -n "${KOTONE_MQ_DRYRUN:-}" && "${KOTONE_MQ_DRYRUN:-}" != gh ]]; then
     echo "DRYRUN: would push the batch heads and gh pr merge ${prs[*]}"; printf '%s\n' "${prs[@]}" >>"$BF"; exit 0; fi
@@ -549,7 +592,7 @@ batch_body() {
 finish_merged() {
   local f="$1" note="$2" log="$3" pr id line dep; pr="$(f_get "$f" pr)"; id="$(f_get "$f" task)"
   dep="$(norm_deploy "$(f_get "$f" deploy)" || f_get "$f" deploy)"
-  line="$(mqlog_line "$f" "$B_START" merged - "$B_ID" "$B_SIZE" "$(sed -n "s/^$pr //p" "$B_BF.sha" 2>/dev/null | tail -1)" "$dep" - "$(cat "$B_BF.check" 2>/dev/null || true)" "$(fixup_note_of "$FIXUP_NOTE" "$pr" "$f")")"
+  line="$(mqlog_line "$f" "$B_START" merged - "$B_ID" "$B_SIZE" "$(sed -n "s/^$pr //p" "$B_BF.sha" 2>/dev/null | tail -1)" "$dep" - "$(cat "$B_BF.check" 2>/dev/null || true)" "$(entry_note "$FIXUP_NOTE" "$pr" "$f" "$B_BF.lane")")"
   if [[ "$dep" == yes && $BATCH -gt 1 ]]; then pending_logs+=("$line"); else mqlog_emit "$line"; fi
   mark_merged "$id" "PR $pr ($note)" || relfail=1
   { cat "$f"; echo "result: merged ($note)"; echo "finished: $(date -Is)"; echo "log: $log"; } | atomic_write "$f"
@@ -632,6 +675,58 @@ fixup_note_of() {
   [[ -n "$fx" ]] || fx="$(f_get "$f" fixup)"
   [[ -z "$fx" ]] || echo "review kept by fix-up rule: $fx"
 }
+# ---- check lane: docs-only fast lane (see header) ---------------------------------------------
+# lane_decide <main base> <final head> [<PR head commit>...]: sets LANE (light|full) and LANE_WHY. Runs git in the cwd (the queue worktree).
+# Always returns 0; every doubt means full.
+lane_decide() {
+  local base="$1" final="$2" h mb out all="" meta path om nm ost pat ok n=0 bad="" paths="" shown
+  local -a gl; shift 2
+  LANE=full; LANE_WHY=""
+  if [[ -z "$LANE_GLOBS" || -z "$LIGHT_CHECK" ]]; then LANE_WHY="no docs-only list and light check configured"; return 0; fi
+  read -ra gl <<<"$LANE_GLOBS"
+  out="$(git diff --raw --no-renames "$base" "$final" 2>/dev/null)" || { LANE_WHY="cannot list the changed files"; return 0; }
+  all="$out"
+  for h in "$@"; do
+    mb="$(git merge-base "$base" "$h" 2>/dev/null)" || { LANE_WHY="cannot find the merge base of ${h:0:12}"; return 0; }
+    out="$(git diff --raw --no-renames "$mb" "$h" 2>/dev/null)" || { LANE_WHY="cannot list the changed files of ${h:0:12}"; return 0; }
+    all="$all"$'\n'"$out"
+  done
+  while IFS=$'\t' read -r meta path; do
+    [[ -n "$meta" ]] || continue
+    read -r om nm _ _ ost <<<"${meta#:}"
+    if [[ "$om" == 120000 || "$nm" == 120000 || "$om" == 160000 || "$nm" == 160000 ]]; then LANE_WHY="$path is a symlink or submodule entry"; return 0; fi
+    [[ "$ost" == [AMD] ]] || { LANE_WHY="$path has change status $ost"; return 0; }
+    ok=0; for pat in "${gl[@]}"; do [[ -n "$pat" && "$path" == $pat ]] && { ok=1; break; }; done
+    if [[ $ok -eq 0 ]]; then bad="${bad:+$bad, }$path"; else paths+="$path"$'\n'; fi
+    n=$((n+1))
+  done <<<"$all"
+  if [[ -n "$bad" ]]; then LANE_WHY="not on the docs-only list: $bad"; return 0; fi
+  [[ $n -gt 0 ]] || { LANE_WHY="no changed files found"; return 0; }
+  paths="$(sort -u <<<"${paths%$'\n'}")"; n="$(wc -l <<<"$paths" | tr -d ' ')"
+  shown="$(head -20 <<<"$paths" | paste -sd, - | sed 's/,/, /g')"; [[ $n -le 20 ]] || shown="$shown, ... (+$((n-20)) more)"
+  LANE=light; LANE_WHY="all $n changed files are on the docs-only list: $shown"
+}
+# lane_announce <lane file> <pr...>: (only when the project configured the lane, even partly) print the lane and why, remember it for the run-log note, comment on each PR (best effort, never fails).
+lane_announce() {
+  local lf="$1" pr msg; shift
+  rm -f "$lf"; [[ -n "$LANE_GLOBS$LIGHT_CHECK" ]] || return 0   # lane feature off (nothing configured): no note, no comment, same as before it existed
+  msg="Merge queue: $LANE check ($([[ "$LANE" == light ]] && echo "light check: $LIGHT_CHECK" || echo "full scripts/check.sh")); $LANE_WHY"
+  echo "$msg"; printf 'lane: %s (%s)\n' "$LANE" "$LANE_WHY" >"$lf"
+  for pr in "$@"; do
+    if [[ -n "${KOTONE_MQ_DRYRUN:-}" && "${KOTONE_MQ_DRYRUN:-}" != gh ]]; then echo "DRYRUN: would comment on PR $pr: $msg"
+    else "$GH" pr comment "$pr" --body "$msg" >/dev/null 2>&1 || echo "WARNING: could not comment the lane on PR $pr"; fi
+  done
+}
+# run_lane_check: the check of the lane chosen by lane_decide. rc = the check's rc.
+run_lane_check() {
+  if [[ "$LANE" == light ]]; then KOTONE_MQ=1 KOTONE_MQ_LANE=light bash -c "$LIGHT_CHECK"; else KOTONE_MQ=1 ./scripts/check.sh; fi
+}
+# entry_note <fix-up note file> <pr> <entry file> <lane file>: the run-log note: fix-up note and lane note joined by "; ".
+entry_note() {
+  local fx ln=""; fx="$(fixup_note_of "$1" "$2" "$3")"; [[ -f "$4" ]] && ln="$(cat "$4")"
+  if [[ -n "$fx" && -n "$ln" ]]; then echo "$fx; $ln"; else echo "${fx:-$ln}"; fi
+}
+
 # flush_pending <result override or ""> <deploy secs>: write the run-log lines held back until the one production deploy of a batch run.
 flush_pending() {
   local l fl; local -a a
@@ -693,6 +788,8 @@ case "$cmd" in
     exec 8>"$OPS_DIR/.runner"; flock -n 8 || { echo "another merge-queue run is active"; exit 1; }
     MQ="$WORKTREES/$SLUG-mq"
     [[ -d "$MQ" ]] || git worktree add -q --detach "$MQ" origin/main
+    MQ="$(cd "$MQ" && pwd)"   # absolute: used after a cd into it (a link stays a link, for the check below)
+    queue_worktree_ok || exit 1   # before any entry changes state
     LOGS="$OPS_DIR/logs"; mkdir -p "$LOGS"
     relfail=0; skipped=""; nobatch=""; want_deploy=0; depfail=0; deploy_of_batch=""; pending_logs=(); FIXUP_REPO="$MQ"
     # Finalize claims a previous run marked merged but never released.
@@ -751,6 +848,7 @@ case "$cmd" in
         (
           set -e; cd "$MQ"
           git fetch -q origin
+          clean_start || exit $?
           info="$("$GH" pr view "$pr" --json state,headRefName,headRefOid -q '[.state,.headRefName,.headRefOid]|@tsv' 2>/dev/null || true)"
           IFS=$'\t' read -r pst head hoid <<<"$info"
           [[ -z "${KOTONE_MQ_HEAD:-}" ]] || head="$KOTONE_MQ_HEAD"
@@ -758,7 +856,11 @@ case "$cmd" in
           [[ "$pst" == CLOSED ]] && { echo "PR $pr is closed (not merged)"; exit 3; }
           if [[ "$pst" != MERGED ]]; then [[ -n "$head" ]] || { echo "PR $pr is not open"; exit 3; }; fi
           if why="$(contained_reason "$pst" "$head" "$hoid")"; then skip_contained "$pr" "$why"; exit 10; fi
-          git checkout -q -B "mq-$pr" "origin/$head"
+          # The commit to merge is read once and must be the reviewed one: the branch may have moved since GitHub answered, and
+          # origin/$head moves with every fetch or push from any worktree of this clone.
+          tip="$(git rev-parse -q --verify "origin/$head^{commit}")" || { echo "origin/$head not found"; exit 20; }
+          [[ "$tip" == "$hoid" ]] || verify_reviewed "$f" "$tip" || exit 29
+          git checkout -q -B "mq-$pr" "$tip"
           base="$(git rev-parse origin/main)"
           git merge -q --no-edit origin/main || {
             git merge --abort
@@ -769,10 +871,11 @@ case "$cmd" in
           git merge-base --is-ancestor "$pre" HEAD || { echo "PRE-MERGE HOOK moved HEAD off the merged PR head"; exit 26; }
           oid="$(git rev-parse HEAD)"
           cst0=$SECONDS
-          KOTONE_MQ=1 ./scripts/check.sh || { rc=$?; echo "$((SECONDS - cst0))" >"$log.check"; echo "CHECK FAILED (rc=$rc): not pushing or merging"; exit "$rc"; }
+          lane_decide "$base" "$oid" "$tip"; lane_announce "$log.lane" "$pr"
+          run_lane_check || { rc=$?; echo "$((SECONDS - cst0))" >"$log.check"; echo "CHECK FAILED (rc=$rc): not pushing or merging"; exit "$rc"; }
           echo "$((SECONDS - cst0))" >"$log.check"; echo "$oid" >"$log.sha"
           clean_after_check "$oid" || exit $?
-          record_checked
+          [[ "$LANE" == light ]] || record_checked
           if [[ -n "${KOTONE_MQ_DRYRUN:-}" && "${KOTONE_MQ_DRYRUN:-}" != gh ]]; then echo "DRYRUN: would push HEAD:$head and gh pr merge $pr"; exit 0; fi
           locked f_append "$f" "pushed: $oid" || { echo "cannot record pushed head"; exit 28; }
           if [[ "${KOTONE_MQ_DRYRUN:-}" == gh ]]; then echo "DRYRUN(gh): skipping push of $oid"
@@ -795,7 +898,7 @@ case "$cmd" in
       if [[ $rc -eq 75 ]]; then
         f_append "$f" "transient: $(date -Is)"
         if [[ $(grep -c '^transient: ' "$f") -lt 3 ]]; then
-          mqlog_emit "$(mqlog_line "$f" "$t0" transient "merge not accepted yet" - 1 "$(cat "$log.sha" 2>/dev/null || true)" "${deploy:-$deploy_raw}" - "$(cat "$log.check" 2>/dev/null || true)" "$(fixup_note_of "$FIXUP_NOTE" "$pr" "$f")")"
+          mqlog_emit "$(mqlog_line "$f" "$t0" transient "merge not accepted yet" - 1 "$(cat "$log.sha" 2>/dev/null || true)" "${deploy:-$deploy_raw}" - "$(cat "$log.check" 2>/dev/null || true)" "$(entry_note "$FIXUP_NOTE" "$pr" "$f" "$log.lane")")"
           locked set_state "$id" queued "transient merge failure" >/dev/null || true
           echo "PR $pr: merge not accepted yet (transient); left in queue, re-run to retry"; tail -8 "$log"
           skipped="$skipped $f"; continue
@@ -819,9 +922,9 @@ case "$cmd" in
         merged*) [[ $contained -eq 1 ]] && lcause="already contained in main"; [[ $recovered -eq 1 ]] && lcause="recovered after an interrupted run" ;;
         *) lres="$(classify_result "$rc" "$log")"; lcause="$(failure_cause "$log" "$result")"; lsha="" ;;
       esac
-      lline="$(mqlog_line "$f" "$t0" "$lres" "$lcause" - 1 "$lsha" "${deploy:-$deploy_raw}" "$dsecs" "$(cat "$log.check" 2>/dev/null || true)" "$(fixup_note_of "$FIXUP_NOTE" "$pr" "$f")")"
+      lline="$(mqlog_line "$f" "$t0" "$lres" "$lcause" - 1 "$lsha" "${deploy:-$deploy_raw}" "$dsecs" "$(cat "$log.check" 2>/dev/null || true)" "$(entry_note "$FIXUP_NOTE" "$pr" "$f" "$log.lane")")"
       if [[ "$lres" == merged && "${deploy:-}" == yes && $BATCH -gt 1 ]]; then pending_logs+=("$lline"); else mqlog_emit "$lline"; fi
-      rm -f "$log.check" "$log.sha" "$log.fixup"
+      rm -f "$log.check" "$log.sha" "$log.fixup" "$log.lane"
       { cat "$f"; echo "result: $result"; echo "finished: $(date -Is)"; echo "log: $log"; } | atomic_write "$f"
       mv -f "$f" "$OPS_DIR/done/pr$pr-$(date +%s%N)"
       if [[ "$result" == merged* ]]; then

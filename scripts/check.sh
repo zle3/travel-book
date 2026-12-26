@@ -44,7 +44,10 @@ fi
 step "internal links"
 node scripts/test/linkcheck.mjs dist
 
-step "browser smoke (every route, desktop + phone, light + dark)"
+step "titles, descriptions and structured data"
+node scripts/test/seo.mjs dist
+
+step "browser smoke and accessibility (every route, desktop + phone, light + dark)"
 node scripts/test/smoke.mjs
 
 step "races (scripts/test/races/*.race.mjs)"

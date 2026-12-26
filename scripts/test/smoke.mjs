@@ -1,5 +1,5 @@
 // Browser smoke test over every built page: loads without JS errors, no sideways
-// scroll on a phone, 44x44 tap targets on a phone, works in light and dark. Serves dist/ with Astro's preview().
+// scroll on a phone, 44x44 tap targets on a phone, accessible (axe-core), works in light and dark. Serves dist/ with Astro's preview().
 // Usage: node scripts/test/smoke.mjs [--dist <dir>]
 //   --dist = serve a different built site (default ./dist).
 // Redirect pages (meta refresh, e.g. legacy demo paths) are not checked for overflow or console
@@ -11,6 +11,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { chromium } from "playwright";
+import { axeProblems } from "./axe.mjs";
 import { smallTapTargets } from "./taps.mjs";
 
 const argv = process.argv.slice(2);
@@ -165,6 +166,7 @@ for (const v of views) {
           return null;
         });
         if (ghost) failures.push(`${label}: invisible tappable ${ghost.selector} (inside ${ghost.cause}) at ${ghost.x},${ghost.y}`);
+        for (const p of await axeProblems(page)) failures.push(`${label}: accessibility: ${p}`);
         // Tap targets on phones: every visible interactive element has a hit box of at least 44x44 CSS px.
         // Exempt: a link inside running text (an inline <a> in a paragraph that has other text around it).
         // The phone menu is opened first so its items are measured too (closed = not visible = skipped).
@@ -173,6 +175,8 @@ for (const v of views) {
           await page.waitForTimeout(350);
           const small = await evalSettled(page, smallTapTargets);
           if (small.length) failures.push(`${label}: tap target under 44x44: ${[...new Set(small)].slice(0, 6).join("; ")}`);
+          // the page again with its menu open, when it has one
+          if (await page.$("[data-menu-toggle], [data-dd-button]")) for (const p of await axeProblems(page)) failures.push(`${label} (menu open): accessibility: ${p}`);
         }
       }
     } catch (e) {

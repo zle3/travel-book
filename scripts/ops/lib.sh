@@ -4,13 +4,19 @@
 #
 # Everything is resolved from THIS file's location, never from the caller's cwd: a runner may be
 # started inside a task worktree that later gets removed (that broke auto-release once).
+# Git's own overrides too: set by a caller, they would point every git command here, the queue's clean start included, at another tree.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 ROOT="$(cd "$HERE/../.." && pwd -P)"
 ORIG_PWD="$(pwd -P 2>/dev/null || true)"
 cd "$ROOT"
 shopt -s nullglob
 # Project identity comes from ops/project.conf (KOTONE_SLUG=...), written by kotone-new.
+# The queue's docs-only lane (mq.sh) decides which PRs skip the full check, so its two settings count only when that file sets them:
+# values from the caller's environment are dropped before it is read, and set (empty) after it, so the legacy prefix below skips them too.
+unset KOTONE_MQ_DOCS_ONLY_GLOBS KOTONE_MQ_LIGHT_CHECK
 [[ -f "$ROOT/ops/project.conf" ]] && . "$ROOT/ops/project.conf"
+KOTONE_MQ_DOCS_ONLY_GLOBS="${KOTONE_MQ_DOCS_ONLY_GLOBS:-}"; KOTONE_MQ_LIGHT_CHECK="${KOTONE_MQ_LIGHT_CHECK:-}"
 # Optional, for a project that adopted the framework with its own names (set in ops/project.conf):
 #   KOTONE_OPS_DIRNAME    state dir under .git (default kotone-ops)
 #   KOTONE_LEGACY_PREFIX  e.g. PTAI: every PTAI_<X> env var is also read as KOTONE_<X> (when that is unset)

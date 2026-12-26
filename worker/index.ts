@@ -14,7 +14,7 @@ export interface Env extends ApiEnv {
   ASSETS: { fetch(request: Request): Promise<Response> };
   /** Required while the gate is on; unset = fail closed. */
   SITE_PASSWORD?: string;
-  /** HMAC key for session cookies; falls back to a key derived from SITE_PASSWORD. */
+  /** Part of the HMAC key for session cookies, together with SITE_PASSWORD; optional. */
   GATE_SECRET?: string;
   /** "1" lets verified search-engine crawlers past the gate. Default (unset or anything else) is OFF: no search indexing. */
   GATE_ALLOW_SEARCH?: string;
@@ -70,8 +70,9 @@ async function safeEqual(a: string, b: string): Promise<boolean> {
   return diff === 0;
 }
 
+/** The key holds both secrets, so changing either one ends every session. */
 async function sign(value: string, env: Env): Promise<string> {
-  const secret = env.GATE_SECRET || `kotone-gate-v1:${env.SITE_PASSWORD ?? ""}`;
+  const secret = `${env.GATE_SECRET || "kotone-gate-v1"}:${env.SITE_PASSWORD ?? ""}`;
   const key = await crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   return hex(await crypto.subtle.sign("HMAC", key, enc.encode(value)));
 }
