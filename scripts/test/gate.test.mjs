@@ -105,6 +105,16 @@ await test("SITE_PASSWORD unset -> gate, never content (even with cookie)", asyn
   assert.equal(p.status, 401);
 });
 
+await test("password changed with GATE_SECRET set -> sessions from the old password end, the new one works", async () => {
+  const old = cookieOf(await login("hunter2"));
+  const e = env({ SITE_PASSWORD: "new" }); // GATE_SECRET unchanged: the setup docs/PASSWORD.md describes
+  const res = await handle(req("/", { cookie: old }), e, deps({ now: () => t }));
+  assert.equal(res.status, 401);
+  assert.ok(!(await res.text()).includes("SECRET SITE CONTENT"));
+  const fresh = cookieOf(await login("new", {}, e));
+  assert.equal((await handle(req("/", { cookie: fresh }), e, deps({ now: () => t }))).status, 200);
+});
+
 await test("GATE_SECRET absent: derived key works and changes with password", async () => {
   const e = env({ GATE_SECRET: undefined });
   const c = cookieOf(await login("hunter2", {}, e));

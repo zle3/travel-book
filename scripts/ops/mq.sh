@@ -51,8 +51,9 @@
 #   1. Review gate: the PR must carry a comment whose body is EXACTLY `reviewed <sha>`, <sha> = the PR's CURRENT 40-char head
 #      commit (a kotone-reviewer pass; any later push makes it stale). If gh cannot be read, the add is refused.
 #      KOTONE_MQ_REQUIRE_REVIEW (project.conf or env, default 1; only the value 0 turns the gate off).
-#      The lead may waive ONE PR with env KOTONE_MQ_REVIEW_WAIVE=<pr> (printed as a WARNING). `add` records the reviewed sha
-#      (or WAIVED / OFF) in the entry as `reviewed:`; `run` re-verifies it per entry/batch member (rc 29): the PR's head must be that
+#      The lead may waive ONE PR with env KOTONE_MQ_REVIEW_WAIVE=<pr> (printed as a WARNING), for its CURRENT head only:
+#      a later commit needs a review or a new waiver. `add` records that sha (or OFF) in the entry as `reviewed:`, plus `waived: yes`;
+#      `run` re-verifies it per entry/batch member (rc 29): the PR's head must be that
 #      sha or a commit the runner itself pushed (`pushed:` lines, so transient retries work). New commits after `add` = refused, claim
 #      `failed`, re-add after a fresh review. An entry recorded OFF/without `reviewed:` is refused while the gate is on.
 #      Loud stderr WARNINGs on add/run: REQUIRE_REVIEW=0, REVIEW_WAIVE set, KOTONE_MQ_GH set without an isolated KOTONE_OPS_DIR, and
@@ -66,8 +67,9 @@
 #   or untracked files) and only add commits on top, otherwise the entry/batch is aborted. Non-zero = entry fails (claim kept,
 #   PR open; in a batch: the batch falls back to singles). Its commits are checked and pushed together with the PR head.
 # Check lane (docs-only fast lane): KOTONE_MQ_DOCS_ONLY_GLOBS (space separated bash patterns, `*` also matches `/`, like the fix-up globs) and
-#   KOTONE_MQ_LIGHT_CHECK (a shell command, run with `bash -c` in the queue worktree in place of scripts/check.sh), both in project.conf (the main
-#   checkout's copy; a PR cannot change its own list). After the pre-merge hook, if EVERY path the entry changes is on the list the light check runs
+#   KOTONE_MQ_LIGHT_CHECK (a shell command, run with `bash -c` in the queue worktree in place of scripts/check.sh), both ONLY in project.conf (the main
+#   checkout's copy; a PR cannot change its own list, and the environment does not count).
+#   After the pre-merge hook, if EVERY path the entry changes is on the list the light check runs
 #   instead of the full check. The paths are the union of (a) the PR head against its merge base with origin/main and (b) origin/main against the
 #   final checked head (so pre-merge hook commits count), listed with renames split into delete + add: both the old and the new path must match.
 #   Anything else is the full check: a path off the list (deleted or renamed ones included), a symlink or submodule entry, a diff that cannot be
@@ -104,7 +106,7 @@ MQLOG="${KOTONE_MQ_LOG:-$OPS_DIR/mq-log}"
 REQUIRE_FAST_STAMP="${KOTONE_MQ_REQUIRE_FAST_STAMP:-0}"   # only the exact value 1 turns the stamp requirement on
 FIXUP_TEST_GLOBS="${KOTONE_MQ_FIXUP_TEST_GLOBS:-}"; FIXUP_DOC_GLOBS="${KOTONE_MQ_FIXUP_DOC_GLOBS:-}"; FIXUP_MAX_LINES="${KOTONE_MQ_FIXUP_MAX_LINES:-40}"
 [[ "$FIXUP_MAX_LINES" =~ ^[0-9]+$ ]] || { echo "WARNING: KOTONE_MQ_FIXUP_MAX_LINES='$FIXUP_MAX_LINES' is not a number; using 40" >&2; FIXUP_MAX_LINES=40; }
-LANE_GLOBS="${KOTONE_MQ_DOCS_ONLY_GLOBS:-}"; LIGHT_CHECK="${KOTONE_MQ_LIGHT_CHECK:-}"; LANE=full; LANE_WHY=""
+LANE_GLOBS="$KOTONE_MQ_DOCS_ONLY_GLOBS"; LIGHT_CHECK="$KOTONE_MQ_LIGHT_CHECK"; LANE=full; LANE_WHY=""
 FIXUP_REPO="$ROOT"; FIXUP_NOTE=""   # run sets FIXUP_REPO to the queue worktree and FIXUP_NOTE to a per-entry note file
 warn() { echo "WARNING: $*" >&2; }
 # Safety switches announce themselves once per add/run, on stderr. "Test mode" = an isolated KOTONE_OPS_DIR.
@@ -163,16 +165,18 @@ find_hook() {
   done; return 1
 }
 # review_gate <pr>: rc 0 only when a comment is exactly `reviewed <current head sha>`; every error path refuses.
-# It sets REVIEWED_SHA (the reviewed head, WAIVED or OFF), which `add` records in the entry for `run` to re-verify.
-REVIEWED_SHA=""; REVIEW_BASE=""; REVIEW_FIXUP=""; REVIEW_HEAD=""
+# It sets REVIEWED_SHA (the reviewed or waived head, or OFF) and REVIEW_WAIVED (yes or empty), which `add` records in the entry
+# for `run` to re-verify.
+REVIEWED_SHA=""; REVIEW_WAIVED=""; REVIEW_BASE=""; REVIEW_FIXUP=""; REVIEW_HEAD=""
 review_gate() {
   local pr="$1" head bodies
-  REVIEW_BASE=""; REVIEW_FIXUP=""; REVIEW_HEAD=""
+  REVIEW_BASE=""; REVIEW_FIXUP=""; REVIEW_HEAD=""; REVIEW_WAIVED=""
   [[ "$REQUIRE_REVIEW" == 0 ]] && { REVIEWED_SHA=OFF; return 0; }
-  if [[ "${KOTONE_MQ_REVIEW_WAIVE:-}" == "$pr" ]]; then echo "WARNING: review gate waived for PR $pr (KOTONE_MQ_REVIEW_WAIVE)"; REVIEWED_SHA=WAIVED; return 0; fi
   head="$("$GH" pr view "$pr" --json headRefOid -q .headRefOid 2>&1)" || { echo "REFUSED: cannot read the head of PR $pr from GitHub: $head"; return 1; }
   [[ "$head" =~ ^[0-9a-f]{40}$ ]] || { echo "REFUSED: GitHub did not return a 40-char head commit for PR $pr (got: ${head:0:80})"; return 1; }
   REVIEW_HEAD="$head"
+  if [[ "${KOTONE_MQ_REVIEW_WAIVE:-}" == "$pr" ]]; then
+    echo "WARNING: review gate waived for PR $pr at $head (KOTONE_MQ_REVIEW_WAIVE)"; REVIEWED_SHA="$head"; REVIEW_WAIVED=yes; return 0; fi
   bodies="$("$GH" pr view "$pr" --json comments -q '.comments[].body|@json' 2>&1)" || { echo "REFUSED: cannot read the comments of PR $pr from GitHub: ${bodies:0:200}"; return 1; }
   if ! grep -Fxq -- "\"reviewed $head\"" <<<"$bodies"; then
     local why="" cand
@@ -229,13 +233,14 @@ fixup_ok() {
 # verify_reviewed <entry file> <PR head now>: run-time re-check of the reviewed-sha gate. rc 0 ok, 29 refused. The PR head must be the
 # reviewed commit recorded at `add`, or a commit this runner pushed itself (recorded as `pushed:` lines, so transient retries work).
 verify_reviewed() {
-  local f="$1" cur="$2" rv pr; rv="$(f_get "$f" reviewed)"; pr="$(f_get "$f" pr)"
+  local f="$1" cur="$2" rv pr what="the reviewed commit is"; rv="$(f_get "$f" reviewed)"; pr="$(f_get "$f" pr)"
+  [[ -z "$(f_get "$f" waived)" ]] || what="the waiver is for"
   case "$rv" in
     "") [[ "$REQUIRE_REVIEW" == 0 ]] && return 0
         echo "REFUSED: queue entry for PR $pr records no review (queued before reviews were recorded). Re-add it after a kotone-reviewer pass."; return 29 ;;
     OFF) [[ "$REQUIRE_REVIEW" == 0 ]] && return 0
         echo "REFUSED: PR $pr was queued while the review gate was off, and it is on now. Re-add it after a kotone-reviewer pass."; return 29 ;;
-    WAIVED) return 0 ;;
+    WAIVED) echo "REFUSED: the waiver of PR $pr names no commit (queued before waivers were bound to one). Re-add it after a kotone-reviewer pass or with a new waiver."; return 29 ;;
   esac
   [[ "$cur" =~ ^[0-9a-f]{40}$ ]] || { echo "REFUSED: cannot read the current head of PR $pr from GitHub (got: ${cur:0:80}); not merging unreviewed code."; return 29; }
   [[ "$cur" == "$rv" ]] && return 0
@@ -246,7 +251,7 @@ verify_reviewed() {
     [[ -z "$FIXUP_NOTE" ]] || echo "$pr: $fx" >>"$FIXUP_NOTE"
     return 0
   fi
-  echo "REFUSED: PR $pr head is $cur but the reviewed commit is $rv: new commits after it was queued. Get a fresh 'reviewed <sha>' comment and re-add the PR."
+  echo "REFUSED: PR $pr head is $cur but $what $rv: new commits after it was queued. Get a fresh 'reviewed <sha>' comment and re-add the PR."
   fixup_enabled && echo "(fix-up rule did not apply: $fx)"
   return 29
 }
@@ -308,7 +313,7 @@ readd_queued() {
   fi
   cat "$gout"; rm -f "$gout"
   k="$(q_sorted | grep -nFx -- "$f" | cut -d: -f1)"
-  if [[ "$REVIEWED_SHA" == "$old" && "$REVIEW_BASE" == "$(f_get "$f" review-base)" ]]; then
+  if [[ "$REVIEWED_SHA" == "$old" && "$REVIEW_BASE" == "$(f_get "$f" review-base)" && "$REVIEW_WAIVED" == "$(f_get "$f" waived)" ]]; then
     echo "$tag: nothing changed (reviewed commit ${old:0:12} is current), position $k"; return 0
   fi
   fast_stamp_gate "$pr" || { echo "$tag: nothing changed."; return 1; }
@@ -317,6 +322,7 @@ readd_queued() {
   f_set "$f" reviewed "$REVIEWED_SHA" || { echo "$tag: cannot update the entry; nothing changed."; return 1; }
   if [[ -n "$REVIEW_BASE" ]]; then f_set "$f" review-base "$REVIEW_BASE" && f_set "$f" fixup "$REVIEW_FIXUP"
   else f_del "$f" review-base && f_del "$f" fixup; fi || { echo "ERROR: $tag, reviewed updated but the fix-up lines could not be reset; check the entry"; return 1; }
+  if [[ -n "$REVIEW_WAIVED" ]]; then f_set "$f" waived yes; else f_del "$f" waived; fi || { echo "ERROR: $tag, reviewed updated but the waived line could not be; check the entry"; return 1; }
   echo "$tag: reviewed commit updated ${old:0:12} -> ${REVIEWED_SHA:0:12}, position $k"
 }
 do_add() {
@@ -333,6 +339,7 @@ do_add() {
   last="$(q_sorted | tail -1)"; n=1; [[ -n "$last" ]] && n=$(( $(f_get "$last" order) + 1 ))
   f="$OPS_DIR/queue/pr$pr"; [[ -e "$f" ]] && f="$f.$(date +%s%N)"
   printf 'pr: %s\ntask: %s\nagent: %s\ndeploy: %s\nqueued: %s\norder: %s\nreviewed: %s\n' "$pr" "$id" "$agent" "$deploy" "$(date -Is)" "$n" "$REVIEWED_SHA" | atomic_write "$f"
+  [[ -z "$REVIEW_WAIVED" ]] || f_set "$f" waived yes
   [[ -z "$REVIEW_BASE" ]] || { f_set "$f" review-base "$REVIEW_BASE"; f_set "$f" fixup "$REVIEW_FIXUP"; }
   if [[ "$prio" == yes ]]; then
     f_set "$f" priority yes
@@ -364,7 +371,6 @@ do_move() {
 do_remove() { local f id; f="$(qfile "$1")" || { echo "PR $1 not in queue"; return 1; }
   id="$(f_get "$f" task)"; [[ "$(get_state "$id")" == merging ]] && { echo "PR $1 is merging now"; return 1; }
   rm -f "$f"; [[ "$(get_state "$id")" == queued ]] && set_state "$id" started "dequeued PR $1"; echo "removed PR $1 from the queue"; }
-do_state() { set_state "$@"; }
 
 # contained_reason <state> <head-branch> <head-oid>: run inside the mq worktree after `git fetch`. Prints why the PR adds nothing
 # to origin/main (rc 0), else rc 1. Covers stacked/contained PRs: GitHub says MERGED, the head is an ancestor of main, or every
@@ -532,7 +538,7 @@ batch_restore() {
 # 28 push, 30 guard, 33 no clean start, check/merge rc otherwise. Nonzero always means "fall back to singles" for whatever is not in <merged-file>.
 batch_body() {
   BF="$1"; shift
-  local n=$# i pr info pst head hoid why pre rc
+  local n=$# i pr info pst head hoid tip why pre rc
   # globals (not local): batch_restore runs as the EXIT trap of this subshell and needs them
   prs=("$@"); heads=(); cs=(); pushed=(); orig=(); attempted=()
   cd "$MQ"; git fetch -q origin
@@ -544,11 +550,11 @@ batch_body() {
     IFS=$'\t' read -r pst head hoid <<<"$info"
     [[ "$pst" == OPEN && -n "$head" ]] || { echo "PR $pr is not open (state=${pst:-?}); batch aborted"; exit 20; }
     if why="$(contained_reason "$pst" "$head" "$hoid")"; then echo "PR $pr looks contained in main ($why); batch aborted"; exit 20; fi
-    git rev-parse -q --verify "origin/$head^{commit}" >/dev/null || { echo "origin/$head not found; batch aborted"; exit 20; }
-    [[ -z "$hoid" || "$(git rev-parse "origin/$head")" == "$hoid" ]] || { echo "PR $pr: GitHub head $hoid != fetched origin/$head; batch aborted"; exit 20; }
+    tip="$(git rev-parse -q --verify "origin/$head^{commit}")" || { echo "origin/$head not found; batch aborted"; exit 20; }   # read once, as in the one-PR flow
+    [[ -z "$hoid" || "$tip" == "$hoid" ]] || { echo "PR $pr: GitHub head $hoid != fetched origin/$head; batch aborted"; exit 20; }
     verify_reviewed "${BFILES[i]}" "$hoid" || exit 29
-    heads+=("$head"); orig+=("$(git rev-parse "origin/$head")")
-    git merge -q --no-edit "origin/$head" || { git merge --abort 2>/dev/null || true; echo "CONFLICT merging PR $pr ($head) into the batch"; exit 21; }
+    heads+=("$head"); orig+=("$tip")
+    git merge -q -m "Merge remote-tracking branch 'origin/$head'" "$tip" || { git merge --abort 2>/dev/null || true; echo "CONFLICT merging PR $pr ($head) into the batch"; exit 21; }
     cs+=("$(git rev-parse HEAD)")
     if [[ $i -gt 0 && "${cs[i]}" == "${cs[i-1]}" ]]; then echo "PR $pr adds nothing to the batch; batch aborted"; exit 20; fi
   done

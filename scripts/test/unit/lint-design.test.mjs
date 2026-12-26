@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,6 +13,7 @@ function lint(files, config) {
   for (const [f, body] of Object.entries(files)) { mkdirSync(dirname(join(d, f)), { recursive: true }); writeFileSync(join(d, f), body); }
   if (config) { mkdirSync(join(d, "ops")); writeFileSync(join(d, "ops/lint-design.json"), JSON.stringify(config)); }
   const r = spawnSync("node", [LINT, "--root", d], { encoding: "utf8" });
+  rmSync(d, { recursive: true, force: true });
   return { rc: r.status, out: r.stdout + r.stderr };
 }
 

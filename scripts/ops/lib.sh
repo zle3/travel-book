@@ -12,7 +12,11 @@ ORIG_PWD="$(pwd -P 2>/dev/null || true)"
 cd "$ROOT"
 shopt -s nullglob
 # Project identity comes from ops/project.conf (KOTONE_SLUG=...), written by kotone-new.
+# The queue's docs-only lane (mq.sh) decides which PRs skip the full check, so its two settings count only when that file sets them:
+# values from the caller's environment are dropped before it is read, and set (empty) after it, so the legacy prefix below skips them too.
+unset KOTONE_MQ_DOCS_ONLY_GLOBS KOTONE_MQ_LIGHT_CHECK
 [[ -f "$ROOT/ops/project.conf" ]] && . "$ROOT/ops/project.conf"
+KOTONE_MQ_DOCS_ONLY_GLOBS="${KOTONE_MQ_DOCS_ONLY_GLOBS:-}"; KOTONE_MQ_LIGHT_CHECK="${KOTONE_MQ_LIGHT_CHECK:-}"
 # Optional, for a project that adopted the framework with its own names (set in ops/project.conf):
 #   KOTONE_OPS_DIRNAME    state dir under .git (default kotone-ops)
 #   KOTONE_LEGACY_PREFIX  e.g. PTAI: every PTAI_<X> env var is also read as KOTONE_<X> (when that is unset)

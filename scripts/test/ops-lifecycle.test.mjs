@@ -5,10 +5,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync, spawn } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, cpSync, chmodSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, cpSync, chmodSync, symlinkSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+// One folder holds everything this run creates (setup() below and every `mktemp` of the scripts, through TMPDIR); it goes when the run ends.
+const RUN_TMP = mkdtempSync(join(tmpdir(), 'kotone-ops-run-'));
+process.env.TMPDIR = RUN_TMP;
+process.on('exit', () => rmSync(RUN_TMP, { recursive: true, force: true, maxRetries: 3 }));
 
 const SLUG = 'testproj';
 // Snapshot of leak-prone names in the REAL default worktrees dir; the last test of this file asserts nothing new appeared there.
@@ -823,9 +828,29 @@ test('K6 review at run (single): an entry queued while the gate was off is refus
 });
 test('K6 review at run (single): a waived entry still merges', () => {
   const c = real(setup()); c.ready('v4'); c.heads = '314=task/v4';
-  const r0 = sh(c.repo, 'scripts/ops/mq.sh add 314 v4 a no', { ...c.env, KOTONE_MQ_REQUIRE_REVIEW: '1', KOTONE_MQ_REVIEW_WAIVE: '314', KOTONE_FAKE_REVIEW_HEAD: 'a'.repeat(40) });
+  const r0 = sh(c.repo, 'scripts/ops/mq.sh add 314 v4 a no', { ...c.env, KOTONE_MQ_REQUIRE_REVIEW: '1', KOTONE_MQ_REVIEW_WAIVE: '314', KOTONE_FAKE_REVIEW_HEAD: originHead(c, 'v4') });
   assert.equal(r0.status, 0, r0.stdout + r0.stderr);
   const r = c.go(1, GATE_ON); assert.equal(r.status, 0, r.stdout + r.stderr); assert.equal(c.merges().length, 1);
+});
+const addWaived = (c, id, pr) => { const sha = originHead(c, id);
+  const r = sh(c.repo, `scripts/ops/mq.sh add ${pr} ${id} a no`, { ...c.env, KOTONE_MQ_REQUIRE_REVIEW: '1', KOTONE_MQ_REVIEW_WAIVE: String(pr), KOTONE_FAKE_REVIEW_HEAD: sha }); assert.equal(r.status, 0, r.stdout + r.stderr); return sha; };
+test('review at run: a waiver covers the commit it was given for, not later ones', () => {
+  const c = real(setup()); c.ready('v7'); const sha = addWaived(c, 'v7', 353); c.heads = '353=task/v7';
+  const entry = readFileSync(join(c.env.KOTONE_OPS_DIR, 'queue/pr353'), 'utf8'); assert.match(entry, new RegExp(`^reviewed: ${sha}$`, 'm')); assert.match(entry, /^waived: yes$/m);
+  pushMore(c, 'v7');
+  const r = c.go(1, GATE_ON); assert.match(r.stdout, /REFUSED: PR 353 head is \w{40} but the waiver is for/); assert.equal(c.merges().length, 0); assert.equal(c.state('v7'), 'failed');
+});
+test('review at run: an old entry whose waiver names no commit is refused with a request to add it again', () => {
+  const c = real(setup()); c.ready('v8'); const sha = addWaived(c, 'v8', 354); c.heads = '354=task/v8';
+  const f = join(c.env.KOTONE_OPS_DIR, 'queue/pr354'); writeFileSync(f, readFileSync(f, 'utf8').replace(/^waived: .*\n/m, '').replace(/^reviewed: .*$/m, 'reviewed: WAIVED'));
+  const r = c.go(1, GATE_ON); assert.match(r.stdout, /REFUSED: the waiver of PR 354 names no commit.*Re-add it/); assert.equal(c.merges().length, 0); assert.equal(c.state('v8'), 'failed');
+  addWaived(c, 'v8', 354); const r2 = c.go(1, GATE_ON); assert.match(r2.stdout, /PR 354: merged/, r2.stdout + r2.stderr);
+});
+test('readd: a review replaces a waiver, a new waiver replaces a stale one', () => {
+  const c = real(setup()); c.ready('v9'); addWaived(c, 'v9', 355); const f = join(c.env.KOTONE_OPS_DIR, 'queue/pr355');
+  pushMore(c, 'v9'); const second = addWaived(c, 'v9', 355); assert.match(readFileSync(f, 'utf8'), new RegExp(`^reviewed: ${second}$`, 'm')); assert.match(readFileSync(f, 'utf8'), /^waived: yes$/m);
+  const wt = join(c.env.KOTONE_WORKTREES, `${SLUG}-v9`); writeFileSync(join(wt, 'third.txt'), '3'); git(wt, 'add', '.'); git(wt, 'commit', '-qm', 'third'); git(wt, 'push', '-q', 'origin', 'task/v9');
+  const third = addReviewed(c, 'v9', 355); assert.match(readFileSync(f, 'utf8'), new RegExp(`^reviewed: ${third}$`, 'm')); assert.doesNotMatch(readFileSync(f, 'utf8'), /^waived:/m);
 });
 test('K6 review at run (batch): a PR with new commits aborts the batch; the reviewed one merges, the changed one is refused', () => {
   const c = real(setup()); c.ready('v5'); c.ready('v6'); addReviewed(c, 'v5', 315); addReviewed(c, 'v6', 316); c.heads = '315=task/v5,316=task/v6'; pushMore(c, 'v6');
@@ -833,6 +858,20 @@ test('K6 review at run (batch): a PR with new commits aborts the batch; the revi
   assert.match(r.stdout, /BATCH FAILED/); assert.match(r.stdout, /REFUSED: PR 316 head/);
   assert.deepEqual(c.merges().map((l) => l.match(/pr merge (\d+)/)[1]), ['315']);
   assert.equal(c.state('v6'), 'failed'); assert.ok(!existsSync(c.claimFile('v5')), 'reviewed one released');
+});
+
+test('review at run (batch): the head that was compared is the one merged, also when the branch moves in between', () => {
+  const c = real(setup()); c.ready('w1'); c.ready('w2'); addReviewed(c, 'w1', 351); addReviewed(c, 'w2', 352); c.heads = '351=task/w1,352=task/w2';
+  const wt = join(c.env.KOTONE_WORKTREES, `${SLUG}-w2`); writeFileSync(join(wt, 'w2-more.txt'), 'more'); git(wt, 'add', '.'); git(wt, 'commit', '-qm', 'more');  // not pushed yet
+  // a git in front of the real one: the second merge of the batch (w2) finds the branch pushed from its worktree a moment earlier
+  const bin = join(c.T, 'bin'), n = join(c.T, 'merges'), realGit = sh(c.T, 'command -v git').stdout.trim(); mkdirSync(bin);
+  writeFileSync(join(bin, 'git'), `#!/usr/bin/env bash\nif [[ "$1" == merge ]]; then echo x >> ${n}; [[ $(wc -l < ${n}) -ne 2 ]] || ${realGit} -C ${wt} push -q origin task/w2; fi\nexec ${realGit} "$@"\n`);
+  chmodSync(join(bin, 'git'), 0o755);
+  const r = c.go(2, { ...GATE_ON, PATH: `${bin}:${process.env.PATH}` });
+  assert.ok(existsSync(n) && readFileSync(n, 'utf8').split('\n').length > 2, 'the branch moved during the run');
+  assert.ok(!names(c).includes('w2-more.txt'), 'the later commit is not on main');
+  // the queue's push is then rejected by the newer branch, and the batch fails loudly as for any head it cannot restore
+  assert.match(r.stdout, /ERROR: PR 352 FAILED/); assert.equal(c.merges().length, 0); assert.equal(c.state('w2'), 'failed');
 });
 
 test('K6 restore: after a post-push batch failure every PR head is put back, so no single can carry another PR\'s commits', () => {
@@ -1285,6 +1324,7 @@ test('mq-runlog fix-up at run: the cap counts from the originally reviewed commi
 });
 
 // ---- k8-harden: worktree lock, fix-up edge cases, test isolation -------------------------------------------------
+// The list holds full paths, and the temp folder has a random name: match an entry by its branch, never by a bare task id.
 const wtList = (c) => git(c.repo, 'worktree', 'list', '--porcelain');
 test('k8 worktree lock: start locks the worktree; a bare `git worktree prune` keeps it even while its folder is moved away', () => {
   const c = setup(); const wt = c.ready('k1');
@@ -1300,7 +1340,7 @@ test('k8 worktree lock: `git worktree remove` without force refuses a started ta
   const r = sh(c.repo, `git worktree remove ${JSON.stringify(wt)}`, c.env); assert.notEqual(r.status, 0); assert.match(r.stderr, /locked/);
   const r2 = sh(c.repo, `git worktree remove --force ${JSON.stringify(wt)}`, c.env); assert.notEqual(r2.status, 0, 'a single --force does not override the lock');
   assert.ok(existsSync(wt));
-  const rel = c.task('release', 'k2'); assert.equal(rel.status, 0, rel.stdout + rel.stderr); assert.ok(!existsSync(wt)); assert.doesNotMatch(wtList(c), /k2/);
+  const rel = c.task('release', 'k2'); assert.equal(rel.status, 0, rel.stdout + rel.stderr); assert.ok(!existsSync(wt)); assert.doesNotMatch(wtList(c), /refs\/heads\/task\/k2$/m);
 });
 test('k8 worktree lock: release tolerates an already-unlocked worktree', () => {
   const c = setup(); const wt = c.ready('k3'); git(c.repo, 'worktree', 'unlock', wt);
@@ -1313,12 +1353,12 @@ test('k8 worktree lock: release with the folder gone succeeds and drops only its
   const c = setup(); const w5 = c.ready('k5'); const w6 = c.ready('k6');
   sh(c.repo, `rm -rf ${JSON.stringify(w5)}`);
   const rel = c.task('release', 'k5'); assert.equal(rel.status, 0, rel.stdout + rel.stderr); assert.doesNotMatch(rel.stdout + rel.stderr, /could not remove/);
-  assert.doesNotMatch(wtList(c), /k5/); assert.match(wtList(c), new RegExp(`worktree ${w6}`)); assert.ok(existsSync(w6));
+  assert.doesNotMatch(wtList(c), /refs\/heads\/task\/k5$/m); assert.match(wtList(c), new RegExp(`worktree ${w6}`)); assert.ok(existsSync(w6));
   assert.ok(!existsSync(c.claimFile('k5')));
 });
 test('k8 worktree lock: a worktree whose folder is gone is still protected from prune until release (verify reports MISSING)', () => {
   const c = setup(); const wt = c.ready('k7'); sh(c.repo, `rm -rf ${JSON.stringify(wt)}`);
-  git(c.repo, 'worktree', 'prune'); assert.match(wtList(c), /k7/);
+  git(c.repo, 'worktree', 'prune'); assert.match(wtList(c), /refs\/heads\/task\/k7$/m);
   assert.match(c.task('verify', 'k7').stdout, /MISSING: task k7/);
 });
 
@@ -1559,6 +1599,14 @@ test('lane: the pre-merge hook counts, a hook commit outside the list sends a do
   const c = laneSetup(); addHook(c, 'mq-pre-merge', 'echo v > version.txt; git add version.txt; git commit -qm version');
   c.lanePR('h1', 79, { add: { 'docs/new.md': 'n\n' } });
   laneOk(c, c.go(1), 'full', ['check'], 'not on the docs-only list: version.txt');
+});
+test('lane: the settings count only in project.conf; the same names in the environment of the run change nothing', () => {
+  const own = { DOCS_ONLY_GLOBS: '*', LIGHT_CHECK: 'echo light >> "$KOTONE_TEST_LOG"' }, env = (p) => Object.fromEntries(Object.entries(own).map(([k, v]) => [`${p}_MQ_${k}`, v]));
+  // nothing in the file; the ${VAR:-} form older projects have; a project with its own prefix for environment variables
+  for (const [conf, prefix] of [['', 'KOTONE'], ['KOTONE_MQ_DOCS_ONLY_GLOBS="${KOTONE_MQ_DOCS_ONLY_GLOBS:-}"\nKOTONE_MQ_LIGHT_CHECK="${KOTONE_MQ_LIGHT_CHECK:-}"\n', 'KOTONE'], ['KOTONE_LEGACY_PREFIX="PTAI"\n', 'PTAI']]) {
+    const c = laneSetup(conf); c.lanePR('e1', 86, { add: { 'docs/new.md': 'n\n' } });
+    const r = c.go(1, env(prefix)); assert.equal(r.status, 0, r.stdout + r.stderr); assert.deepEqual(c.events(), ['check'], `${prefix}: ${conf}`);
+  }
 });
 test('lane: a failing light check fails the entry, nothing is merged, claim kept', () => {
   const c = laneSetup('KOTONE_MQ_DOCS_ONLY_GLOBS="docs/*"\nKOTONE_MQ_LIGHT_CHECK="exit 3"\n'); c.lanePR('f1', 80, { add: { 'docs/new.md': 'n\n' } });
