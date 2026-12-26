@@ -1,12 +1,16 @@
 # Site password gate: how to run it
 
-This is the owner's how-to for the password gate on https://travel.zachle.info. The gate lives in the edge Worker (`worker/index.ts`). Technical detail is in `worker/README.md`; hosting and token details are in `ops/OPERATIONS.md`.
+**The gate is off.** https://travel.zachle.info is public (owner decision 2026-11-24, see `PRODUCT.md`): nobody needs a password. This page is the owner's how-to for the case that the gate is turned on again (section 4).
+
+The gate lives in the edge Worker (`worker/index.ts`). Technical detail is in `worker/README.md`; hosting and token details are in `ops/OPERATIONS.md`.
 
 Run every command below in your own terminal. Never paste the password, or any secret, into a chat.
 
-## What the gate does
+## What the gate does when it is on
 
-The password gate is **permanent**: every visitor sees the password page ((with the credit set in `worker/site-config.ts`)) until they enter the password. A correct password sets a signed cookie that lasts 30 days. Search indexing is **off** by owner decision: search engines, including Google, Bing and Apple, get the gate too (`GATE_ALLOW_SEARCH="0"`), every response carries a `noindex` header, and robots.txt disallows all crawlers. AI crawlers and generic scrapers get a 403 whether or not they have a password. If the password is not configured, the gate fails closed and shows a "not configured" page.
+Every visitor sees the password page (with the credit set in `worker/site-config.ts`) until they enter the password. A correct password sets a signed cookie that lasts 30 days. If the password is not configured, the gate fails closed and shows a "not configured" page.
+
+These stay on whether the gate is on or off: search indexing is off by owner decision (`GATE_ALLOW_SEARCH="0"`; every response carries a `noindex` header and robots.txt disallows all crawlers), and AI crawlers and generic scrapers get a 403.
 
 ## 1. Set the password the first time
 
@@ -49,9 +53,11 @@ The password gate is **permanent**: every visitor sees the password page ((with 
    ```
 3. All existing sign-ins stop working. The password stays the same.
 
-## 4. The gate stays on
+## 4. Turn the gate on or off
 
-The gate is not turned off for this site. The `GATE_DISABLED` variable exists in the code for other uses, but **do not set it for travel.zachle.info**: it would open the whole site to everyone.
+The switch is `GATE_DISABLED` in `wrangler.jsonc`: `"1"` is off (now), `"0"` is on. It takes effect with the next deploy. Only the owner decides this; an agent makes the change.
+
+Before turning it on, set both secrets (section 1), or every visitor sees the "not configured" page.
 
 ## Troubleshooting
 
