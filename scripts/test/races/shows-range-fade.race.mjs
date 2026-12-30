@@ -10,8 +10,8 @@ export default async function (page, base) {
     await p.goto(base + "/", { waitUntil: "load" });
     await p.locator("#qr1 [data-src=mine]").waitFor(); // the app has started
     await p.locator('#bar [data-tab="shows"]').tap();
+    await p.locator("#shows .empty", { hasText: "Couldn't load shows" }).waitFor();   // the last time the page is drawn
     const rng = p.locator("#shows .rng");
-    await rng.waitFor();
     const css = await rng.evaluate((el) => { const c = getComputedStyle(el); return { mask: c.maskImage || c.webkitMaskImage, snap: c.scrollSnapType, align: getComputedStyle(el.querySelector(".chip")).scrollSnapAlign }; });
     assert.match(css.mask, /linear-gradient/, "right edge fades");
     assert.match(css.snap, /x/, "chips snap horizontally");

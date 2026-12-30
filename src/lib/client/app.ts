@@ -17,7 +17,7 @@ import { initSheet } from "./sheet";
 import type { SheetCtl, Snap } from "./sheet";
 import { $, $$, SF_VIEW, denseDismissed, dismissDense, esc, icon, isDesktop, loadFilters, loadPicks, loadSort, loadView, reducedMotion, saveFilters, savePicks, saveSort, saveView, setTheme, theme, toast } from "./store";
 import type { Config, Place, Sort, View } from "./store";
-import { AWARD_HEX, catOf, heartBtn, michelinPeekHtml, peekHtml, rowHtml, sheetHead } from "./ui";
+import { AWARD_HEX, catOf, heartBtn, michelinPeekHtml, peekHtml, rowHtml, sheetHead, showsHeadHtml } from "./ui";
 
 export interface App {
   cfg: Config; places: Place[]; byId: Map<string, Place>; filters: Filters; picks: string[]; shared: string[];
@@ -476,6 +476,11 @@ ${cfg.manifest.hasBeen ? `<label class="sw"><span class="nm">Hide places I have 
     if (opening) ($("[data-tab=places]", shows) ?? shows).focus({ preventScroll: true });   // still empty right after the page load: the first draw moves it on
     else if (leaving) showsOpener?.focus({ preventScroll: true });   // the page is hidden now, with whatever had the focus
   };
+  function showsFailed(): void {
+    const shows = $("#shows"), focused = shows.contains(document.activeElement);
+    shows.innerHTML = `${showsHeadHtml()}<div class="shows"><div class="empty" role="status"><b>Couldn't load shows.</b>Reload the page to try again.</div></div>`;
+    if (focused) $("[data-tab=places]", shows).focus({ preventScroll: true });
+  }
   app.addLive = (list) => {
     for (const p of list) { if (app.byId.has(p.id)) continue; app.places.push(p); app.byId.set(p.id, p); }
     app.refresh();
@@ -602,10 +607,14 @@ ${cfg.manifest.hasBeen ? `<label class="sw"><span class="nm">Hide places I have 
   };
   (window as unknown as { requestIdleCallback?: (f: () => void) => void }).requestIdleCallback ? (window as unknown as { requestIdleCallback: (f: () => void) => void }).requestIdleCallback(() => void boot()) : setTimeout(() => void boot(), 0);
 
-  const { initSearch } = await import("./search-ui");
-  initSearch(app);
-  const [{ initWeather }, { initShows }, { initLive }] = await Promise.all([import("./weather-ui"), import("./shows-ui"), import("./live")]);
-  initWeather(app); initShows(app); initLive(app);
+  // Each part loads by itself: one that fails leaves the others working.
+  const missing = (part: string) => (err: unknown): void => console.warn(`${part} unavailable`, err);
+  await Promise.all([
+    import("./search-ui").then((m) => m.initSearch(app)).catch(missing("search")),
+    import("./weather-ui").then((m) => m.initWeather(app)).catch(missing("weather")),
+    import("./shows-ui").then((m) => m.initShows(app)).catch((err) => { missing("shows")(err); showsFailed(); }),
+    import("./live").then((m) => m.initLive(app)).catch(missing("live")),
+  ]);
   if (location.search.includes("debug")) (window as unknown as { __tbApp: App }).__tbApp = app;
   document.fonts?.ready.then(topH).catch(() => {});
   window.dispatchEvent(new CustomEvent("tb:ready"));

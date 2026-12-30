@@ -6,6 +6,9 @@ import { cityOf } from "../picks";
 import type { Cat, Config, Place } from "./store";
 import { esc, icon, isNew } from "./store";
 
+/** Top of the Shows page. Also used by app.ts, when the script that fills the page cannot be loaded. */
+export const showsHeadHtml = (): string => `<div class="shead2"><h2>Shows coming up</h2><button class="ibtn" data-act="tab" data-tab="places" aria-label="Close shows" type="button">${icon("u-close")}</button></div>`;
+
 export const AWARD_HEX: Record<string, string> = { star: "--michelin", bib: "--aw-bib", green: "--aw-green", sel: "--aw-sel" };
 export const catOf = (cfg: Config, id: string): Cat & { group: string } => (cfg.categories.categories.find((c) => c.id === id) ?? { ...cfg.categories.uncategorized, group: "other" }) as Cat & { group: string };
 

@@ -4,6 +4,7 @@ import type { Range, ShowLike } from "../shows";
 import type { App } from "./app";
 import type { LiveEvent } from "./live";
 import { $, esc, icon, isNew } from "./store";
+import { showsHeadHtml } from "./ui";
 
 interface Show extends ShowLike { url: string; price: string; age: string; live?: boolean; added?: string }
 const REGIONS: [string, string][] = [["bayarea", "Bay Area"], ["seattle", "Seattle"], ["losangeles", "Los Angeles"]];
@@ -54,13 +55,16 @@ export function initShows(app: App): void {
     const status = state === "loading" ? `<div class="empty"><b>Loading shows…</b></div>`
       : state === "error" ? `<div class="empty"><b>Couldn't load shows.</b>The listing could not be reached right now.<button class="btn" data-act="showsRetry" type="button">Try again</button></div>`
       : !list.length ? `<div class="empty"><b>No shows match.</b>Try another day range, region or search.</div>` : "";
-    const had = host.contains(document.activeElement) ? focusKey(document.activeElement as HTMLElement) : null;   // the page is drawn again when listings arrive
-    host.innerHTML = `<div class="shead2"><h2>Shows coming up</h2><button class="ibtn" data-act="tab" data-tab="places" aria-label="Close shows" type="button">${icon("u-close")}</button></div>
+    // The page is drawn again when listings arrive and with every letter typed: keep the focus and the place in the search text.
+    const was = host.contains(document.activeElement) ? document.activeElement as HTMLElement : null;
+    const had = was && focusKey(was), at = was instanceof HTMLInputElement ? [was.selectionStart, was.selectionEnd] as const : null;
+    host.innerHTML = `${showsHeadHtml()}
 <div class="showsbar"><div class="seg" role="group" aria-label="Region">${REGIONS.map(([k, l]) => `<button data-act="region2" data-r="${k}" aria-pressed="${region === k}" type="button">${l}</button>`).join("")}</div>
 <div class="search flat"><label class="vh" for="sq">Search shows</label>${icon("u-search")}<input id="sq" type="search" placeholder="Search shows, venues, genres" value="${esc(q)}" autocomplete="off" /></div>
 <div class="cw rng" role="group" aria-label="Date range">${RANGES.map(([k, l]) => `<button class="chip" data-act="range" data-range="${k}" aria-pressed="${range === k}" type="button">${l}</button>`).join("")}</div></div>
 <div class="shows" aria-live="polite">${status}${rows}<p class="credit-l">Listings from <a href="https://19hz.info" target="_blank" rel="noopener">19hz.info</a>, fetched by this site and cached for about an hour.</p></div>`;
     if (had) (host.querySelector<HTMLElement>(had) ?? $<HTMLElement>("[data-tab=places]", host)).focus({ preventScroll: true });
+    if (at) $<HTMLInputElement>("#sq", host).setSelectionRange(at[0], at[1]);
   }
 
   host.addEventListener("click", (e) => {
@@ -74,11 +78,7 @@ export function initShows(app: App): void {
     const t = e.target as HTMLInputElement;
     if (t.id !== "sq") return;
     q = t.value;
-    const pos = t.selectionStart;
     render();
-    const n = $<HTMLInputElement>("#sq");
-    n.focus();
-    n.setSelectionRange(pos, pos);
   });
   const open = (): void => {
     if (!regionSet) region = regionFor(app.view.lng, app.view.lat);
